@@ -288,6 +288,14 @@ async function main() {
   function watchPage(tab) {
     tab.client.on('error', err => console.error('casty: page CDP error:', err.message));
     tab.client.on('Page.loadEventFired', () => void readTabTitle(tab));
+    tab.client.on('Page.javascriptDialogOpening', data => {
+      tab.confirmOpen = data.type === 'confirm';
+      navigation.emit('Page.javascriptDialogOpening', data, tab.client);
+    });
+    tab.client.on('Page.javascriptDialogClosed', data => {
+      tab.confirmOpen = false;
+      navigation.emit('Page.javascriptDialogClosed', data, tab.client);
+    });
     for (const event of ['Page.domContentEventFired', 'Page.loadEventFired', 'Page.frameNavigated',
       'Page.navigatedWithinDocument', 'Browser.downloadWillBegin', 'Browser.downloadProgress']) {
       tab.client.on(event, data => {
@@ -307,7 +315,7 @@ async function main() {
       if (!tabs.has(id) || shuttingDown) { prepared.client.close(); return; }
       tab.client = prepared.client;
       watchPage(tab);
-    } else {
+    } else if (!tab.confirmOpen) {
       await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
     }
     await browserClient.send('Target.activateTarget', { targetId: id });
@@ -321,9 +329,10 @@ async function main() {
     else screencastCleanup();
     if (!tabs.has(id) || shuttingDown) return;
     clearScreen();
-    const info = await client.send('Page.getFrameTree', {}, 1500).catch(() => null);
+    const info = tab.confirmOpen ? null : await client.send('Page.getFrameTree', {}, 1500).catch(() => null);
     navigation.emit('tabSelected', info?.frameTree?.frame || { id, url: tab.url || 'about:blank' });
     publishTabs();
+    if (tab.confirmOpen) await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
     ({ forceCapture, cleanup: screencastCleanup } = await startScreencast(client, {
       width, height, format: screenshotFormat, onFrame,
     }));
@@ -374,7 +383,7 @@ async function main() {
     if (!tabs.has(openerId) || tabs.has(id)) return;
     tabs.set(id, { id, title, url });
     publishTabs();
-    void select(id);
+    if (!tabs.get(activeId)?.confirmOpen) void select(id);
   });
   browserClient.on('Target.targetInfoChanged', ({ targetInfo }) => {
     const { targetId: id, title, url } = targetInfo;

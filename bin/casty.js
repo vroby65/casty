@@ -235,7 +235,7 @@ async function main() {
   // sendFrame includes cursor positioning (single write)
   let urlBar = null;
   function onFrame(data) {
-    if (renderPaused) { traceMouse('frame-paused'); return; }
+    if (renderPaused || urlBar?.editing) { traceMouse('frame-paused'); return; }
     sendFrame(data);
     if (urlBar) urlBar.renderIfDirty();
   }
@@ -288,11 +288,12 @@ async function main() {
     tab.client.on('error', err => console.error('casty: page CDP error:', err.message));
     tab.client.on('Page.loadEventFired', () => void readTabTitle(tab));
     tab.client.on('Page.javascriptDialogOpening', data => {
-      tab.confirmOpen = data.type === 'confirm';
+      if (data.type === 'beforeunload') return;
+      tab.dialogOpen = true;
       navigation.emit('Page.javascriptDialogOpening', data, tab.client);
     });
     tab.client.on('Page.javascriptDialogClosed', data => {
-      tab.confirmOpen = false;
+      tab.dialogOpen = false;
       navigation.emit('Page.javascriptDialogClosed', data, tab.client);
     });
     for (const event of ['Page.domContentEventFired', 'Page.loadEventFired', 'Page.frameNavigated',
@@ -314,7 +315,7 @@ async function main() {
       if (!tabs.has(id) || shuttingDown) { prepared.client.close(); return; }
       tab.client = prepared.client;
       watchPage(tab);
-    } else if (!tab.confirmOpen) {
+    } else if (!tab.dialogOpen) {
       await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
     }
     await browserClient.send('Target.activateTarget', { targetId: id });
@@ -328,10 +329,10 @@ async function main() {
     else screencastCleanup();
     if (!tabs.has(id) || shuttingDown) return;
     clearScreen();
-    const info = tab.confirmOpen ? null : await client.send('Page.getFrameTree', {}, 1500).catch(() => null);
+    const info = tab.dialogOpen ? null : await client.send('Page.getFrameTree', {}, 1500).catch(() => null);
     navigation.emit('tabSelected', info?.frameTree?.frame || { id, url: tab.url || 'about:blank' });
     publishTabs();
-    if (tab.confirmOpen) await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
+    if (tab.dialogOpen) await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
     ({ forceCapture, cleanup: screencastCleanup } = await startScreencast(client, {
       width, height, format: screenshotFormat, onFrame,
     }));
@@ -384,7 +385,7 @@ async function main() {
     if (!tabs.has(openerId) || tabs.has(id)) return;
     tabs.set(id, { id, title, url });
     publishTabs();
-    if (!tabs.get(activeId)?.confirmOpen) void select(id);
+    if (!tabs.get(activeId)?.dialogOpen) void select(id);
   });
   browserClient.on('Target.targetInfoChanged', ({ targetInfo }) => {
     const { targetId: id, title, url } = targetInfo;
@@ -469,6 +470,7 @@ async function main() {
       console.error(`casty: resize ${cw}x${ch} (dev:${t.width}x${vh}) cell:${t.cellWidth}x${t.cellHeight} size:${t.sizeSource} zoom:${t.zoom.toFixed(2)}`);
 
       clearScreen();
+      urlBar.render();
       resetFrameCache();
       disableDedup(3000); // Force re-send for 3s (bcon may not display first frame)
 

@@ -169,7 +169,7 @@ test('input preserves button holds, short drags, event ordering, and address-bar
   execFileSync(process.execPath, ['--input-type=module', '-e', source], { timeout: 5000, stdio: 'pipe' });
 });
 
-test('native confirms can be answered while page input is blocked', () => {
+test('native JavaScript dialogs can be answered while page input is blocked', () => {
   const source = `
     import assert from 'node:assert/strict';
     import { EventEmitter } from 'node:events';
@@ -188,7 +188,7 @@ test('native confirms can be answered while page input is blocked', () => {
       }
       if (method === 'Input.insertText') pageText.push(params.text);
       if (method === 'Page.handleJavaScriptDialog') {
-        answers.push(params.accept);
+        answers.push(params);
         client.emit('Page.javascriptDialogClosed');
         releasePress();
       }
@@ -197,24 +197,51 @@ test('native confirms can be answered while page input is blocked', () => {
     const bar = startInputHandling(client, 10, 20, 1, {}, () => {}, () => {});
     bar.setUrl('https://example.com/');
     const input = str => process.stdin.emit('data', Buffer.from(str));
-    for (const [key, accept] of [['\\x1b', false], ['\\r', true]]) {
+    const open = async (type, message, defaultPrompt = '') => {
       releasePress = undefined;
       input('\\x1b[<0;10;5M');
       await turn();
       assert.equal(typeof releasePress, 'function');
       output = '';
-      client.emit('Page.javascriptDialogOpening', {
-        type: 'confirm', message: 'Continue?\\n\\tCheck this \\x1b[2J',
-      });
+      client.emit('Page.javascriptDialogOpening', { type, message, defaultPrompt });
+    };
+    for (const [key, accept] of [['\\x1b', false], ['\\r', true]]) {
+      await open('confirm', 'Continue?\\n\\tCheck this \\x1b[2J');
       assert.match(output, /\\[Enter\\] OK  \\[Esc\\] Cancel  Continue\\? Check this/);
       assert.ok(!output.includes('\\x1b[2J'), 'terminal escape must be stripped');
       input('ignored');
       input(key);
       await delay(80);
-      assert.equal(answers.at(-1), accept);
+      assert.deepEqual(answers.at(-1), { accept });
       assert.match(output, /https:\\/\\/example\\.com\\//);
     }
-    assert.deepEqual(answers, [false, true]);
+    await open('alert', 'One message');
+    assert.match(output, /\\[Enter\\/Esc\\] OK.*One message/);
+    input('\\r');
+    await turn();
+    assert.deepEqual(answers.at(-1), { accept: true });
+
+    await open('prompt', 'Your value?', '  あbc  ');
+    assert.match(output, /Your value\\?/);
+    assert.ok(output.includes('  あbc  '));
+    input('\\x1b[C');
+    input('X');
+    input('\\r');
+    await turn();
+    assert.deepEqual(answers.at(-1), { accept: true, promptText: '  あbc  X' });
+    assert.equal(bar.editing, false);
+    await open('prompt', 'Your value?', '\\x1b[2Jinitial');
+    assert.ok(!output.includes('\\x1b[2J'), 'terminal controls in the default must be stripped from display');
+    input('\\x15');
+    input('\\r');
+    await turn();
+    assert.deepEqual(answers.at(-1), { accept: true, promptText: '' });
+    await open('prompt', 'Your value?', 'abc');
+    input('discard this');
+    input('\\x1b');
+    await delay(80);
+    assert.deepEqual(answers.at(-1), { accept: false });
+    assert.equal(answers.length, 6);
     assert.deepEqual(pageText, []);
     input('allowed');
     await turn();

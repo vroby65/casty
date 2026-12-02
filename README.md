@@ -4,7 +4,7 @@
 
 [日本語](README.ja.md)
 
-![Casty running in Kitilix with a bookmarked page and Preferences open](docs/screenshot-kitilix.png)
+![Casty running in Kitilix with the Bookmarks menu and delete buttons visible](docs/screenshot-kitilix.png)
 
 ## What's in this fork
 
@@ -41,7 +41,7 @@ Open `[⋮]` at the right of the address bar. Click an item or select it with th
 
 Click `[↻]` to reload or Shift-click it to reload without cache. Click `[×]` to stop a page that is loading.
 
-Click `[☆]` to save the current page to bookmarks. A filled star `[★]` indicates that the current address is already saved. Open **Bookmarks** from the browser menu to revisit it.
+Click `[☆]` to save the current page to bookmarks. A filled star `[★]` indicates that the current address is already saved. In **Bookmarks**, click a name to open it. Click `[D]` on its right or press Delete on the selected bookmark to remove it.
 
 | Shortcut | Action |
 | --- | --- |

@@ -127,7 +127,7 @@ test('tab and navigation rows act on the browser without forwarding toolbar clic
   });
 });
 
-test('the bookmark star and preferences persist through the browser controls', () => {
+test('bookmark controls and preferences persist through the browser menu', () => {
   const home = mkdtempSync(join(tmpdir(), 'casty-preferences-test-'));
   try {
     mkdirSync(join(home, '.casty'));
@@ -137,7 +137,7 @@ test('the bookmark star and preferences persist through the browser controls', (
       import assert from 'node:assert/strict';
       import { EventEmitter } from 'node:events';
       import { setImmediate as turn } from 'node:timers/promises';
-      import { readFileSync, statSync } from 'node:fs';
+      import { readFileSync, statSync, writeFileSync } from 'node:fs';
       import { startInputHandling } from ${JSON.stringify(new URL('../lib/input.js', import.meta.url).href)};
       import { loadKeyBindings } from ${JSON.stringify(new URL('../lib/keys.js', import.meta.url).href)};
       import { loadConfig } from ${JSON.stringify(new URL('../lib/config.js', import.meta.url).href)};
@@ -147,7 +147,11 @@ test('the bookmark star and preferences persist through the browser controls', (
       process.stdout.columns = 80;
       process.stdin.setRawMode = () => {};
       const client = new EventEmitter();
-      client.send = async () => ({ currentIndex: 0, entries: [] });
+      const navigations = [];
+      client.send = async (method, params) => {
+        if (method === 'Page.navigate') navigations.push(params.url);
+        return { currentIndex: 0, entries: [] };
+      };
       startInputHandling(client, 10, 20, 1, loadKeyBindings(), () => {}, () => {}, { client: () => client });
       client.emit('tabsChanged', [{ id: 'tab', title: 'Saved page' }], 'tab');
       client.emit('Page.frameNavigated', { frame: { id: 'tab', url: 'https://saved.example/' } });
@@ -166,6 +170,22 @@ test('the bookmark star and preferences persist through the browser controls', (
         { name: 'Saved page', url: 'https://saved.example/' },
       ]);
       assert.equal(statSync(process.env.HOME + '/.casty/bookmarks.json').mode & 0o777, 0o600);
+      await click(79, 3);
+      await click(55, 9);
+      assert.ok(output.includes('[D]'));
+      await click(55, 8);
+      assert.deepEqual(navigations, ['https://saved.example/']);
+      await click(79, 3);
+      await click(55, 9);
+      await click(79, 8);
+      assert.deepEqual(navigations, ['https://saved.example/']);
+      assert.deepEqual(loadBookmarks(), [{ name: 'Existing', url: 'https://existing.example/' }]);
+      assert.ok(output.slice(-800).includes('[☆]'));
+      assert.ok(output.slice(-800).includes('Bookmarks'), 'the list stays open');
+      input('\\x1b[3~');
+      await turn();
+      assert.deepEqual(loadBookmarks(), []);
+      await click(79, 3);
       client.emit('Page.frameNavigated', { frame: { id: 'tab', url: 'https://other.example/' } });
       assert.ok(output.slice(-800).includes('[☆]'));
       await click(79, 3);
@@ -189,6 +209,12 @@ test('the bookmark star and preferences persist through the browser controls', (
       await turn();
       assert.ok(output.includes('Preference not saved'));
       assert.equal(readConfig().homeUrl, 'https://new.example/');
+      const bookmarksPath = process.env.HOME + '/.casty/bookmarks.json';
+      writeFileSync(bookmarksPath, '{"First":"https://same.example/","Second":"https://same.example/"}');
+      await click(79, 3);
+      await click(55, 9);
+      await click(79, 7);
+      assert.deepEqual(JSON.parse(readFileSync(bookmarksPath, 'utf8')), { Second: 'https://same.example/' });
       process.exit(0);
     `;
     execFileSync(process.execPath, ['--input-type=module', '-e', source], {

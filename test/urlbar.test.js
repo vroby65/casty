@@ -36,23 +36,41 @@ function withBar(cols, url, run, withTabs = false) {
   }
 }
 
-test('each toolbar row has a distinct grayscale background', () => {
+test('gray toolbar rows keep their colors with blue and light gray tabs', () => {
   withBar(80, LONG_URL, ({ bar, capture }) => {
     bar.cancelEditing();
-    bar.setTabs([{ id: 'tab', title: 'Example' }], 'tab');
+    bar.setTabs([{ id: 'first', title: 'First' }, { id: 'second', title: 'Second' }], 'first');
     const rowColors = frame => Array.from(
       frame.matchAll(/\x1b\[[123];1H(.+?)\x1b\[0m/g),
       ([, row]) => Array.from(row.matchAll(/\x1b\[48;5;(\d+)m/g), ([, color]) => Number(color)),
     );
     const rows = rowColors(capture(() => bar.render()));
     assert.equal(rows.length, 3);
-    assert.equal(new Set(rows.map(colors => colors[0])).size, 3);
-    assert.ok(rows[1].some(color => color !== rows[1][0]), 'the active tab should stand out');
-    assert.ok(rows.flat().every(color => color >= 232 && color <= 255), 'all row colors should be gray');
+    const backgrounds = rows.map(([color]) => color);
+    assert.equal(new Set(backgrounds).size, 3);
+    assert.ok(backgrounds.every(color => color >= 232 && color <= 255));
+    assert.ok(rows[1].includes(25), 'the active tab should be blue');
+    assert.ok(rows[1].includes(250), 'inactive tabs should be light gray');
 
     bar.startEditing();
     const editedRows = rowColors(capture(() => bar.render()));
     assert.deepEqual(editedRows, rows);
+  }, true);
+});
+
+test('tab separators occupy one column without changing close button positions', () => {
+  withBar(64, LONG_URL, ({ bar, capture }) => {
+    const tabs = ['first', 'second', 'third'].map(id => ({ id, title: id }));
+    const frame = capture(() => bar.setTabs(tabs, 'first'));
+    const [, tabRow] = frame.match(/\x1b\[2;1H(.+?)\x1b\[0m/);
+    const text = tabRow.replace(/\x1b\[[0-9;]*m/g, '');
+    assert.equal(text.length, 64);
+    assert.deepEqual([...text.matchAll(/│/g)].map(({ index }) => index + 1), [24, 44]);
+    assert.equal(bar.tabAt(23).id, 'first');
+    assert.equal(bar.tabAt(24), null);
+    assert.deepEqual(bar.tabAt(25), { id: 'second', action: 'tab_close' });
+    assert.equal(bar.tabAt(44), null);
+    assert.deepEqual(bar.tabAt(45), { id: 'third', action: 'tab_close' });
   }, true);
 });
 

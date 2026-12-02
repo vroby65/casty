@@ -49,6 +49,7 @@ Key bindings:
   Shift+F5         Reload without cache
   Esc              Stop loading, or dismiss the menu
   Alt+E            Browser menu
+  Ctrl+D           Bookmark the current page
   Ctrl+F           Find text in the page
   Ctrl+T / Ctrl+W  Open / close tab
   Alt+Up/Down      Previous / next tab

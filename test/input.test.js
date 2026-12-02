@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { cellToPixel, pixelToViewport } from '../lib/input.js';
 import { toURL } from '../lib/urlbar.js';
 
@@ -122,6 +125,76 @@ test('tab and navigation rows act on the browser without forwarding toolbar clic
   execFileSync(process.execPath, ['--input-type=module', '-e', source], {
     timeout: 5000, stdio: 'pipe', env: { ...process.env, TERM_PROGRAM: 'kitty', TMUX: '' },
   });
+});
+
+test('the bookmark star and preferences persist through the browser controls', () => {
+  const home = mkdtempSync(join(tmpdir(), 'casty-preferences-test-'));
+  try {
+    mkdirSync(join(home, '.casty'));
+    writeFileSync(join(home, '.casty', 'bookmarks.json'), '{"Existing":"https://existing.example/"}');
+    writeFileSync(join(home, '.casty', 'config.json'), '{"homeUrl":"https://old.example/","audioDevice":"custom"}');
+    const source = `
+      import assert from 'node:assert/strict';
+      import { EventEmitter } from 'node:events';
+      import { setImmediate as turn } from 'node:timers/promises';
+      import { readFileSync, statSync } from 'node:fs';
+      import { startInputHandling } from ${JSON.stringify(new URL('../lib/input.js', import.meta.url).href)};
+      import { loadKeyBindings } from ${JSON.stringify(new URL('../lib/keys.js', import.meta.url).href)};
+      import { loadConfig } from ${JSON.stringify(new URL('../lib/config.js', import.meta.url).href)};
+      import { loadBookmarks } from ${JSON.stringify(new URL('../lib/bookmarks.js', import.meta.url).href)};
+      let output = '';
+      process.stdout.write = value => { output += value; return true; };
+      process.stdout.columns = 80;
+      process.stdin.setRawMode = () => {};
+      const client = new EventEmitter();
+      client.send = async () => ({ currentIndex: 0, entries: [] });
+      startInputHandling(client, 10, 20, 1, loadKeyBindings(), () => {}, () => {}, { client: () => client });
+      client.emit('tabsChanged', [{ id: 'tab', title: 'Saved page' }], 'tab');
+      client.emit('Page.frameNavigated', { frame: { id: 'tab', url: 'https://saved.example/' } });
+      assert.ok(output.includes('[☆]'));
+      const input = str => process.stdin.emit('data', Buffer.from(str));
+      const click = async (col, row) => {
+        input('\\x1b[<0;' + col + ';' + row + 'M\\x1b[<0;' + col + ';' + row + 'm');
+        await turn();
+      };
+      await click(75, 3);
+      assert.ok(output.includes('[★]'));
+      input('\\x04');
+      await turn();
+      assert.deepEqual(loadBookmarks(), [
+        { name: 'Existing', url: 'https://existing.example/' },
+        { name: 'Saved page', url: 'https://saved.example/' },
+      ]);
+      assert.equal(statSync(process.env.HOME + '/.casty/bookmarks.json').mode & 0o777, 0o600);
+      client.emit('Page.frameNavigated', { frame: { id: 'tab', url: 'https://other.example/' } });
+      assert.ok(output.slice(-800).includes('[☆]'));
+      await click(79, 3);
+      input('\\x1b[A\\x1b[A\\r');
+      await turn();
+      assert.ok(output.includes('Preferences'));
+      await click(55, 6);
+      input('https://new.example/');
+      input('\\r');
+      await turn();
+      assert.equal(loadConfig().homeUrl, 'https://new.example/');
+      const readConfig = () => JSON.parse(readFileSync(process.env.HOME + '/.casty/config.json', 'utf8'));
+      assert.deepEqual(readConfig(), { homeUrl: 'https://new.example/', audioDevice: 'custom' });
+      await click(55, 9);
+      await click(55, 7);
+      assert.equal(readConfig().transport, 'file');
+      assert.equal(loadConfig().transport, 'auto', 'transport changes take effect on restart');
+      await click(55, 6);
+      input('invalid');
+      input('\\r');
+      await turn();
+      assert.ok(output.includes('Preference not saved'));
+      assert.equal(readConfig().homeUrl, 'https://new.example/');
+      process.exit(0);
+    `;
+    execFileSync(process.execPath, ['--input-type=module', '-e', source], {
+      timeout: 5000, stdio: 'pipe', env: { ...process.env, HOME: home, TERM_PROGRAM: 'kitty', TMUX: '' },
+    });
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('hover tracking does not depend on terminal identity or tmux', () => {

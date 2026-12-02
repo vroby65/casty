@@ -4,13 +4,13 @@
 
 [日本語](README.ja.md)
 
-![Casty running in Kitilix with two tabs and the browser menu open](docs/screenshot-kitilix.png)
+![Casty running in Kitilix with a bookmarked page and Preferences open](docs/screenshot-kitilix.png)
 
 ## What's in this fork
 
 - Tabs with individual close buttons and keyboard shortcuts for switching between them.
 - Three toolbar rows for the page title, tabs, and navigation, with a Reload button that becomes Stop while the page loads.
-- A browser menu for tabs, per-tab history, session downloads, bookmarks, and finding text in the page.
+- Bookmark the current page with the star beside the address bar. The browser menu also includes preferences, per-tab history, session downloads, and page search.
 - JavaScript `alert()`, `confirm()`, and `prompt()` dialogs handled inside the terminal.
 - [This fork](https://github.com/vroby65/casty) as the default start page and Home destination.
 
@@ -41,6 +41,8 @@ Open `[⋮]` at the right of the address bar. Click an item or select it with th
 
 Click `[↻]` to reload or Shift-click it to reload without cache. Click `[×]` to stop a page that is loading.
 
+Click `[☆]` to save the current page to bookmarks. A filled star `[★]` indicates that the current address is already saved. Open **Bookmarks** from the browser menu to revisit it.
+
 | Shortcut | Action |
 | --- | --- |
 | Alt+L | Enter a URL or search. Type `/b query` to search bookmarks. |
@@ -51,13 +53,16 @@ Click `[↻]` to reload or Shift-click it to reload without cache. Click `[×]` 
 | Shift+F5 | Reload without using the cache. |
 | Esc | Stop loading or dismiss the menu. |
 | Alt+E | Open the browser menu. |
+| Ctrl+D | Bookmark the current page. |
 | Ctrl+F | Find text in the current page. |
 | Ctrl+T / Ctrl+W | Open or close a tab. |
 | Alt+Up / Alt+Down | Switch to the previous or next tab. |
 | Alt+C / Ctrl+V | Copy selected text or paste. |
 | Ctrl+Q | Quit. |
 
-In `~/.casty/config.json`, set `homeUrl` to choose another start page or `headlessShellPath` to select a standalone shell. The `--headless-shell` option takes precedence over that setting. Customize shortcuts in `~/.casty/keys.json` and save bookmarks as name–URL pairs in `~/.casty/bookmarks.json`.
+Open **Preferences** from `[⋮]` to change the home page, search URL, language, image transport and format, mouse tracking, camera and microphone, or headless shell path. Press Enter to save a text field or Esc to cancel. Home and search changes apply immediately. Restart Casty to apply the other settings.
+
+Preferences are stored in `~/.casty/config.json`. The `--headless-shell` option takes precedence over the stored path. Customize shortcuts in `~/.casty/keys.json`. Bookmarks are saved in `~/.casty/bookmarks.json`, and older files with name–URL pairs remain readable.
 
 ## Tests
 

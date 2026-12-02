@@ -41,7 +41,7 @@ ffmpeg 経由でカメラとマイクをキャプチャし、Google Meet や Zoo
 
 ```bash
 git clone https://github.com/vroby65/casty.git
-cd casty && npm ci
+cd casty && npm install
 ./bin/casty
 ```
 

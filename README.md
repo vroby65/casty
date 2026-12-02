@@ -20,7 +20,7 @@ You need Node.js 18 or later and a terminal that supports the Kitty graphics pro
 ```bash
 git clone https://github.com/vroby65/casty.git
 cd casty
-npm ci
+npm install
 ./bin/casty
 ```
 

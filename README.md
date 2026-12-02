@@ -4,6 +4,8 @@
 
 [日本語](README.ja.md)
 
+![Casty running in Kitilix with two tabs and the fork's GitHub home page](docs/screenshot-kitilix.png)
+
 ## What's in this fork
 
 - Tabs with individual close buttons and keyboard shortcuts for switching between them.

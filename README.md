@@ -4,12 +4,13 @@
 
 [日本語](README.ja.md)
 
-![Casty running in Kitilix with two tabs and the fork's GitHub home page](docs/screenshot-kitilix.png)
+![Casty running in Kitilix with two tabs and the browser menu open](docs/screenshot-kitilix.png)
 
 ## What's in this fork
 
 - Tabs with individual close buttons and keyboard shortcuts for switching between them.
-- Three toolbar rows for the page title, tabs, and Back, Forward, Home, and address controls.
+- Three toolbar rows for the page title, tabs, and navigation, with a Reload button that becomes Stop while the page loads.
+- A browser menu for tabs, per-tab history, session downloads, bookmarks, and finding text in the page.
 - JavaScript `alert()`, `confirm()`, and `prompt()` dialogs handled inside the terminal.
 - [This fork](https://github.com/vroby65/casty) as the default start page and Home destination.
 
@@ -36,12 +37,21 @@ In tmux, set `set -g allow-passthrough on` to let the terminal receive Kitty gra
 
 Run `./bin/casty` to open Home, or pass a URL as the first argument. Click an existing tab to select it, `[+]` to open a tab, or a tab's `[x]` to close it. The `[x]` on the title row quits Casty.
 
+Open `[⋮]` at the right of the address bar. Click an item or select it with the arrow keys and press Enter. Press Esc or click outside the menu to dismiss it.
+
+Click `[↻]` to reload or Shift-click it to reload without cache. Click `[×]` to stop a page that is loading.
+
 | Shortcut | Action |
 | --- | --- |
 | Alt+L | Enter a URL or search. Type `/b query` to search bookmarks. |
 | Alt+F | Show keyboard hints for clickable elements. |
 | Alt+Left / Alt+Right | Go back or forward. |
 | Alt+Home | Open Home in the current tab. |
+| F5 / Ctrl+R | Reload the current page. |
+| Shift+F5 | Reload without using the cache. |
+| Esc | Stop loading or dismiss the menu. |
+| Alt+E | Open the browser menu. |
+| Ctrl+F | Find text in the current page. |
 | Ctrl+T / Ctrl+W | Open or close a tab. |
 | Alt+Up / Alt+Down | Switch to the previous or next tab. |
 | Alt+C / Ctrl+V | Copy selected text or paste. |

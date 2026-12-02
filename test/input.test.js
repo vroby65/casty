@@ -51,7 +51,7 @@ test('tab and navigation rows act on the browser without forwarding toolbar clic
     events.emit('tabsChanged', [{ id: 'first', title: 'First' }, { id: 'second', title: 'Second' }], 'first');
     assert.ok(output.includes('\\x1b[1;1H') && output.includes('Casty — First'));
     assert.ok(output.includes('\\x1b[2;1H') && output.includes('[x] * First') && output.includes('[x]   Second'));
-    assert.ok(output.includes('\\x1b[3;1H') && output.includes('[←] [→] [⌂]'));
+    assert.ok(output.includes('\\x1b[3;1H') && output.includes('[←] [→]') && output.includes('[⌂]'));
     const input = str => process.stdin.emit('data', Buffer.from(str));
     const click = async (col, row) => {
       input('\\x1b[<0;' + col + ';' + row + 'M\\x1b[<0;' + col + ';' + row + 'm');
@@ -67,7 +67,7 @@ test('tab and navigation rows act on the browser without forwarding toolbar clic
     await click(6, 3);
     currentIndex = 1;
     await click(2, 3);
-    await click(10, 3);
+    await click(14, 3);
     input('\\x1b[1;3H');
     await turn();
     assert.deepEqual(calls, [
@@ -76,6 +76,32 @@ test('tab and navigation rows act on the browser without forwarding toolbar clic
       { method: 'Page.navigate', url: 'https://home.example/' },
       { method: 'Page.navigate', url: 'https://home.example/' },
     ]);
+    events.emit('Page.loadEventFired');
+    assert.ok(output.includes('[↻]'));
+    await click(10, 3);
+    assert.ok(output.includes('[×]'));
+    await click(10, 3);
+    input('\\x1b[15;2~');
+    await turn();
+    assert.deepEqual(calls.slice(-3), [
+      { method: 'Page.reload', ignoreCache: false },
+      { method: 'Page.stopLoading' },
+      { method: 'Page.reload', ignoreCache: true },
+    ]);
+    await click(79, 3);
+    assert.ok(output.includes('New tab') && output.includes('Reload without cache'));
+    await click(4, 4);
+    assert.equal(calls.length, 7, 'dismissing the menu must not click the web page');
+    input('\\x1be');
+    await turn();
+    input('\\r');
+    await turn();
+    assert.equal(actions.at(-1), 'open', 'Enter selects the first menu item');
+    await click(79, 3);
+    await click(55, 7);
+    assert.ok(output.includes('History in this tab'));
+    await click(55, 7);
+    assert.deepEqual(calls.at(-1), { method: 'Page.navigateToHistoryEntry', entryId: 10 });
     await click(28, 3);
     assert.equal(bar.editing, true);
     await click(4, 4);

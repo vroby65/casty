@@ -58,18 +58,17 @@ test('gray toolbar rows keep their colors with blue and light gray tabs', () => 
   }, true);
 });
 
-test('tab separators occupy one column without changing close button positions', () => {
+test('tabs sit side by side with their full clickable width', () => {
   withBar(64, LONG_URL, ({ bar, capture }) => {
     const tabs = ['first', 'second', 'third'].map(id => ({ id, title: id }));
     const frame = capture(() => bar.setTabs(tabs, 'first'));
     const [, tabRow] = frame.match(/\x1b\[2;1H(.+?)\x1b\[0m/);
     const text = tabRow.replace(/\x1b\[[0-9;]*m/g, '');
     assert.equal(text.length, 64);
-    assert.deepEqual([...text.matchAll(/│/g)].map(({ index }) => index + 1), [24, 44]);
-    assert.equal(bar.tabAt(23).id, 'first');
-    assert.equal(bar.tabAt(24), null);
+    assert.ok(!/[│|]/.test(text));
+    assert.equal(bar.tabAt(24).id, 'first');
     assert.deepEqual(bar.tabAt(25), { id: 'second', action: 'tab_close' });
-    assert.equal(bar.tabAt(44), null);
+    assert.equal(bar.tabAt(44).id, 'second');
     assert.deepEqual(bar.tabAt(45), { id: 'third', action: 'tab_close' });
   }, true);
 });

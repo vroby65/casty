@@ -45,6 +45,11 @@ Key bindings:
   Ctrl+V           Paste from clipboard
   Alt+Left/Right   Back / Forward
   Alt+Home         Home page
+  F5 / Ctrl+R      Reload the current page
+  Shift+F5         Reload without cache
+  Esc              Stop loading, or dismiss the menu
+  Alt+E            Browser menu
+  Ctrl+F           Find text in the page
   Ctrl+T / Ctrl+W  Open / close tab
   Alt+Up/Down      Previous / next tab
   Ctrl+Q           Quit
@@ -285,22 +290,43 @@ async function main() {
   }
 
   function watchPage(tab) {
+    tab.frameId = tab.id;
+    const setLoading = loading => {
+      tab.loading = loading;
+      if (tab.id === activeId) navigation.emit('loadingChanged', loading);
+    };
     tab.client.on('error', err => console.error('casty: page CDP error:', err.message));
-    tab.client.on('Page.loadEventFired', () => void readTabTitle(tab));
+    tab.client.on('Page.frameStartedLoading', ({ frameId }) => {
+      if (frameId === tab.frameId) setLoading(true);
+    });
+    tab.client.on('Page.frameStoppedLoading', ({ frameId }) => {
+      if (frameId === tab.frameId) setLoading(false);
+    });
+    tab.client.on('Page.frameNavigated', ({ frame }) => {
+      if (!frame.parentId) tab.frameId = frame.id;
+    });
+    tab.client.on('Page.loadEventFired', () => {
+      setLoading(false);
+      void readTabTitle(tab);
+    });
     tab.client.on('Page.javascriptDialogOpening', data => {
-      if (data.type === 'beforeunload') return;
-      tab.dialogOpen = true;
+      tab.dialogOpen = data.type;
       navigation.emit('Page.javascriptDialogOpening', data, tab.client);
     });
     tab.client.on('Page.javascriptDialogClosed', data => {
+      if (tab.dialogOpen === 'beforeunload' && !data.result) setLoading(false);
       tab.dialogOpen = false;
       navigation.emit('Page.javascriptDialogClosed', data, tab.client);
     });
     for (const event of ['Page.domContentEventFired', 'Page.loadEventFired', 'Page.frameNavigated',
-      'Page.navigatedWithinDocument', 'Browser.downloadWillBegin', 'Browser.downloadProgress']) {
+      'Page.navigatedWithinDocument']) {
       tab.client.on(event, data => {
         if (tab.id === activeId) navigation.emit(event, data);
       });
+    }
+    // The page session configured download events in setupPage.
+    for (const event of ['Browser.downloadWillBegin', 'Browser.downloadProgress']) {
+      tab.client.on(event, data => navigation.emit(event, data));
     }
   }
 
@@ -330,7 +356,9 @@ async function main() {
     if (!tabs.has(id) || shuttingDown) return;
     clearScreen();
     const info = tab.dialogOpen ? null : await client.send('Page.getFrameTree', {}, 1500).catch(() => null);
-    navigation.emit('tabSelected', info?.frameTree?.frame || { id, url: tab.url || 'about:blank' });
+    const frame = info?.frameTree?.frame || { id, url: tab.url || 'about:blank' };
+    tab.frameId = frame.id;
+    navigation.emit('tabSelected', { ...frame, loading: tab.loading });
     publishTabs();
     if (tab.dialogOpen) await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
     ({ forceCapture, cleanup: screencastCleanup } = await startScreencast(client, {
@@ -411,7 +439,13 @@ async function main() {
   await browserClient.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] });
 
   // Fast local pages can finish loading before capture and input listeners exist.
-  client.send('Page.navigate', { url }).catch(e => console.error('casty: navigate error:', e.message));
+  const firstClient = client;
+  firstClient.send('Page.navigate', { url }).then(result => {
+    if (client === firstClient && (result.errorText || result.isDownload)) navigation.emit('loadingChanged', false);
+  }).catch(e => {
+    if (client === firstClient) navigation.emit('loadingChanged', false);
+    console.error('casty: navigate error:', e.message);
+  });
 
   async function shutdown() {
     if (shuttingDown) return;

@@ -78,7 +78,7 @@ test('sendFrame emits raw inline kitty graphics outside tmux', async () => {
   await withKitty({}, (kitty) => {
     kitty.setDisplaySize(10, 5);
     const output = captureStdout(() => kitty.sendFrame('abc'));
-    assert.equal(output, `${CURSOR_HOME}\x1b_Ga=T,f=100,q=2,C=1,i=1,c=10,r=5;abc\x1b\\`);
+    assert.equal(output, `${CURSOR_HOME}\x1b_Ga=T,f=100,q=2,C=1,i=1,c=10,r=5,z=-1073741825;abc\x1b\\`);
   });
 });
 
@@ -87,7 +87,7 @@ test('sendFrame wraps chunked inline kitty graphics for tmux', async () => {
     kitty.setDisplaySize(10, 5);
     const payload = 'a'.repeat(5000);
     const sequence = [
-      `\x1b_Ga=T,f=100,q=2,C=1,i=1,c=10,r=5,m=1;${payload.slice(0, 4096)}\x1b\\`,
+      `\x1b_Ga=T,f=100,q=2,C=1,i=1,c=10,r=5,z=-1073741825,m=1;${payload.slice(0, 4096)}\x1b\\`,
       `\x1b_Gm=0;${payload.slice(4096)}\x1b\\`,
     ].join('');
 
@@ -104,7 +104,7 @@ test('sendFrame wraps file transfer mode for tmux', async () => {
 
     assert.equal(
       output,
-      `${CURSOR_HOME}${tmuxWrap(`\x1b_Ga=T,f=100,t=f,q=2,C=1,i=1,c=10,r=5;${tmpPathB64}\x1b\\`)}`,
+      `${CURSOR_HOME}${tmuxWrap(`\x1b_Ga=T,f=100,t=f,q=2,C=1,i=1,c=10,r=5,z=-1073741825;${tmpPathB64}\x1b\\`)}`,
     );
 
     kitty.cleanup();

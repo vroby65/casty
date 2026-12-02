@@ -4,26 +4,30 @@ import { UrlBar } from '../lib/urlbar.js';
 
 const LONG_URL = 'https://example.com/abcdefghijklmnopqrstuvwxyz0123456789';
 
-function withBar(cols, url, run) {
+function withBar(cols, url, run, withTabs = false) {
   const originalWrite = process.stdout.write;
   const originalColumns = process.stdout.columns;
-  const bar = new UrlBar();
+  const bar = new UrlBar(withTabs);
   let output = '';
   process.stdout.columns = cols;
   process.stdout.write = chunk => { output += chunk; return true; };
-  const draw = action => {
+  const capture = action => {
     output = '';
     action();
-    const positions = [...output.matchAll(/\x1b\[1;(\d+)H/g)];
+    return output;
+  };
+  const draw = action => {
+    const frame = capture(action);
+    const positions = [...frame.matchAll(/\x1b\[1;(\d+)H/g)];
     return {
-      text: output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''),
+      text: frame.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''),
       col: Number(positions.at(-1)?.[1]),
     };
   };
   try {
     bar.currentUrl = url;
     const initial = draw(() => bar.startEditing());
-    run({ bar, draw, initial });
+    run({ bar, draw, initial, capture });
   } finally {
     bar.cancelEditing();
     process.stdout.write = originalWrite;
@@ -31,6 +35,26 @@ function withBar(cols, url, run) {
     else process.stdout.columns = originalColumns;
   }
 }
+
+test('each toolbar row has a distinct grayscale background', () => {
+  withBar(80, LONG_URL, ({ bar, capture }) => {
+    bar.cancelEditing();
+    bar.setTabs([{ id: 'tab', title: 'Example' }], 'tab');
+    const rowColors = frame => Array.from(
+      frame.matchAll(/\x1b\[[123];1H(.+?)\x1b\[0m/g),
+      ([, row]) => Array.from(row.matchAll(/\x1b\[48;5;(\d+)m/g), ([, color]) => Number(color)),
+    );
+    const rows = rowColors(capture(() => bar.render()));
+    assert.equal(rows.length, 3);
+    assert.equal(new Set(rows.map(colors => colors[0])).size, 3);
+    assert.ok(rows[1].some(color => color !== rows[1][0]), 'the active tab should stand out');
+    assert.ok(rows.flat().every(color => color >= 232 && color <= 255), 'all row colors should be gray');
+
+    bar.startEditing();
+    const editedRows = rowColors(capture(() => bar.render()));
+    assert.deepEqual(editedRows, rows);
+  }, true);
+});
 
 test('long URLs scroll with the cursor and edits retain the entire URL', () => {
   withBar(20, LONG_URL, ({ bar, draw, initial }) => {

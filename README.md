@@ -1,254 +1,58 @@
-# casty
+# Casty
 
-Run a real Chrome browser inside your terminal.
+**A fork of [Casty by Hironobu Sano](https://github.com/sanohiro/casty).** Casty runs Chrome Headless Shell and renders its pages inside a terminal using the Kitty graphics protocol. It sends keyboard and mouse input to Chrome over the Chrome DevTools Protocol.
 
-**[Japanese](README.ja.md)**
+[日本語](README.ja.md)
 
-casty is not a text-mode browser like w3m or lynx. It launches headless Chrome, grabs the rendered frames over CDP, and draws them in your terminal via Kitty graphics protocol. Think of it as a remote desktop for Chrome that fits in a terminal window.
+## What's in this fork
 
-![casty running on Ghostty](docs/screenshot-ghostty.png)
+- Tabs with individual close buttons and keyboard shortcuts for switching between them.
+- Three toolbar rows for the page title, tabs, and Back, Forward, Home, and address controls.
+- JavaScript `alert()`, `confirm()`, and `prompt()` dialogs handled inside the terminal.
+- [This fork](https://github.com/vroby65/casty) as the default start page and Home destination.
 
-<video src="https://github.com/user-attachments/assets/552f1972-bb53-481e-9516-c36b7e5085d8" autoplay loop muted playsinline></video>
+## Install from source
 
-## How It Works
-
-```
-Terminal (you)          casty               Chrome (headless)
-┌──────────────┐      ┌──────────────┐      ┌──────────────┐
-│  Kitty       │ ←──  │  Screencast  │ ←──  │  Full web    │
-│  graphics    │      │  + hi-res    │      │  rendering   │
-│  display     │      │  capture     │      │  JS, CSS,    │
-│              │ ──→  │  Input       │ ──→  │  Canvas,     │
-│  Mouse/KB    │      │  bridge      │      │  WebGL       │
-└──────────────┘      └──────────────┘      └──────────────┘
-```
-
-Chrome does all the rendering. casty is just a bridge (~2300 lines) that streams frames to your terminal and sends input back. No Playwright, no puppeteer — raw CDP over WebSocket.
-
-Since it's real Chrome, JavaScript, CSS, Canvas, and WebGL all work. Google login works too (stealth patches bypass bot detection). Mouse clicks, scrolling, dragging, typing — everything you'd expect.
-
-## Why use this?
-
-If you're working over SSH on a headless server and need to check a web page, your options are usually `curl`, `lynx`, or forwarding X11. casty gives you an actual browser without leaving the terminal. No X11, no VNC, no Wayland — just a Kitty-compatible terminal.
-
-### Google Meet with camera & mic (experimental)
-
-![Google Meet on casty](docs/screenshot-meet.png)
-
-Camera and microphone can be streamed to WebRTC sites like Google Meet, Zoom, etc. via ffmpeg. Requires `ffmpeg` installed. Background effects are not available since the video is captured directly from the device. See [Configuration](#configuration) to enable.
-
-## Installation
+You need Node.js 18 or later and a terminal that supports the Kitty graphics protocol, such as [Kitilix](https://github.com/vroby65/kitilix), Kitty, or Ghostty. The automatic Chrome Headless Shell download also requires `unzip`.
 
 ```bash
-npm install -g @sanohiro/casty
-casty
-```
-
-Or from source:
-
-```bash
-git clone https://github.com/sanohiro/casty.git
-cd casty && npm install
+git clone https://github.com/vroby65/casty.git
+cd casty
+npm ci
 ./bin/casty
 ```
 
-Chrome Headless Shell is auto-installed to `~/.casty/browsers/` on first run.
-
-To use an existing standalone headless shell, select its executable explicitly:
+Casty downloads Chrome Headless Shell to `~/.casty/browsers/` on first run. To use an installed standalone headless shell, supply its executable:
 
 ```bash
-casty --headless-shell /usr/bin/chromium-headless-shell https://example.com
+./bin/casty --headless-shell /usr/bin/chromium-headless-shell https://example.com
 ```
 
-You can also set `"headlessShellPath": "/usr/bin/chromium-headless-shell"` in
-`~/.casty/config.json`. The command-line option overrides the config. An explicit
-path skips managed downloads and update checks; an invalid path reports an error.
-Without a path, casty uses its managed headless shell and does not select a system
-Chrome/Chromium automatically. External executables must be standalone headless
-shells, not full desktop browsers.
+In tmux, set `set -g allow-passthrough on` to let the terminal receive Kitty graphics commands.
 
-On a minimal Debian installation, the optional external shell and fonts can be
-installed with `apt install chromium-headless-shell ca-certificates fonts-noto-cjk
-fonts-noto-color-emoji`. Then select `/usr/bin/chromium-headless-shell` as above.
+## Use
 
-### Requirements
+Run `./bin/casty` to open Home, or pass a URL as the first argument. Click an existing tab to select it, `[+]` to open a tab, or a tab's `[x]` to close it. The `[x]` on the title row quits Casty.
 
-- A terminal with **Kitty graphics protocol** support (tested on Ghostty, kitty, bcon)
-- Node.js >= 18
-- `unzip` (for Chrome auto-install)
+| Shortcut | Action |
+| --- | --- |
+| Alt+L | Enter a URL or search. Type `/b query` to search bookmarks. |
+| Alt+F | Show keyboard hints for clickable elements. |
+| Alt+Left / Alt+Right | Go back or forward. |
+| Alt+Home | Open Home in the current tab. |
+| Ctrl+T / Ctrl+W | Open or close a tab. |
+| Alt+Up / Alt+Down | Switch to the previous or next tab. |
+| Alt+C / Ctrl+V | Copy selected text or paste. |
+| Ctrl+Q | Quit. |
 
-### tmux
+In `~/.casty/config.json`, set `homeUrl` to choose another start page or `headlessShellPath` to select a standalone shell. The `--headless-shell` option takes precedence over that setting. Customize shortcuts in `~/.casty/keys.json` and save bookmarks as name–URL pairs in `~/.casty/bookmarks.json`.
 
-If you run casty inside tmux, enable passthrough so Kitty graphics escape
-sequences can reach your terminal:
+## Tests
 
-```tmux
-set -g allow-passthrough on
-```
+Run `npm test`. For the browser integration suite, set `CASTY_TEST_HEADLESS_SHELL` to the path of a standalone headless shell. [Test guide](test/README.md)
 
-## Usage
+## Credits and license
 
-```bash
-casty https://google.com
-casty https://youtube.com
-casty   # opens home page
-```
+Hironobu Sano created [the original Casty](https://github.com/sanohiro/casty). Upstream also credits [jjtseng93](https://github.com/jjtseng93/casty) for input and navigation fixes shared in [Casty issue #5](https://github.com/sanohiro/casty/issues/5).
 
-### Keybindings
-
-| Key | Action |
-|-----|--------|
-| Alt+L | Address bar |
-| Alt+F | Hint mode (Vimium-style) |
-| Alt+Left / Right | Back / Forward |
-| Alt+Home | Home page |
-| Ctrl+T / Ctrl+W | Open / close tab |
-| Alt+Up / Down | Previous / next tab |
-| Alt+C | Copy selected text |
-| Ctrl+V | Paste |
-| Ctrl+Q | Quit |
-
-Customizable via `~/.casty/keys.json`.
-
-### Hint Mode
-
-**Alt+F** shows labels on clickable elements. Type the label to click. Labels use home-row keys (`a s d f j k l`).
-
-### Address Bar
-
-**Alt+L** to open. Type a URL or search query. `/b query` searches bookmarks.
-
-The first row shows the page title and an [x] button to quit. Click a tab in the
-second row to select it, use [+] to open a tab, or click a tab's [x] to close it.
-The active tab is marked with an asterisk. The third row has Back, Forward,
-Home, and the address. Links that open a new tab select it automatically.
-
-### Bookmarks
-
-Create `~/.casty/bookmarks.json`:
-
-```json
-{
-  "GitHub": "https://github.com",
-  "YouTube": "https://youtube.com"
-}
-```
-
-### Configuration
-
-`~/.casty/config.json`:
-
-```json
-{
-  "homeUrl": "https://github.com/sanohiro/casty",
-  "searchUrl": "https://www.google.com/search?q=",
-  "transport": "auto",
-  "format": "auto"
-}
-```
-
-| Key | Description | Default |
-|-----|-------------|---------|
-| `homeUrl` | Start page | `https://github.com/sanohiro/casty` |
-| `headlessShellPath` | Explicit path to an external standalone headless shell | Empty (managed download) |
-| `searchUrl` | Search engine URL | `https://www.google.com/search?q=` |
-| `transport` | Image transfer: `auto`, `file`, `inline` | `auto` (bcon/kitty→file, others→inline) |
-| `format` | Capture format: `auto`, `png`, `jpeg` (JPEG requires bcon file transfer; otherwise PNG) | `auto` (bcon file→jpeg adaptive, others→png) |
-| `mouseMode` | `1002` (button-event) or `1003` (any-event) | `1003` (hover enabled) |
-| `media` | Enable camera/mic for WebRTC (experimental, requires `ffmpeg`) | `false` |
-
-Ghostty uses pixel-level mouse coordinates for precise hover and clicks. Inside tmux, casty uses cell coordinates.
-
-## Comparison
-
-| | casty | Browsh | w3m/lynx |
-|---|---|---|---|
-| Engine | Chrome | Firefox | Custom parser |
-| Rendering | Pixel-perfect | Text approximation | Text only |
-| JavaScript | Yes | Yes | No |
-| Display | Kitty graphics | Character cells | Character cells |
-| Dependencies | Node.js + Chrome | Go + Firefox | Standalone |
-
-<details>
-<summary>Technical Details</summary>
-
-The whole thing is about 1200 lines of JavaScript. Here's what's going on under the hood:
-
-- Launches chrome-headless-shell and talks to it via raw CDP WebSocket
-- `Runtime.enable` is never sent (it breaks Google login — discovered the hard way)
-- Stealth patches are injected via `Page.addScriptToEvaluateOnNewDocument` before any page loads
-- Frame capture is hybrid: low-res Screencast triggers change detection, then `Page.captureScreenshot` grabs hi-res frames with proper DPR
-- bcon file transfer uses adaptive JPEG→PNG: fast JPEG during scrolling/video, crisp PNG after things settle
-- Terminal pixel size is detected via CSI 14t for auto-zoom
-
-```
-bin/casty          Shell wrapper (Chrome install/update)
-bin/casty.js       Entry point (terminal, zoom, resize)
-lib/browser.js     CDP browser control, frame capture
-lib/cdp.js         Lightweight CDP WebSocket client
-lib/chrome.js      Chrome detection, launch, profile cleanup
-lib/kitty.js       Kitty graphics protocol (file/inline)
-lib/input.js       Mouse/keyboard handling
-lib/hints.js       Vimium-style hint mode
-lib/urlbar.js      Address/search bar
-lib/config.js      User configuration
-lib/keys.js        Keybinding config
-lib/bookmarks.js   Bookmark search
-```
-
-</details>
-
-## Troubleshooting
-
-### Videos fail to load on ARM64 Linux
-
-Codec support depends on the headless-shell build. Some ARM64 Linux builds do
-not support H.264 video or AAC audio, even when AV1/VP9 video and Opus audio work.
-A video that fails to load or reports a duration of zero can be affected by this
-limitation. Changing the terminal's image transfer format does not add codecs.
-
-To inspect playback from a source checkout, keep casty open on the affected page
-and run this in another terminal as the same user:
-
-```bash
-node scripts/diagnose-playback.mjs
-```
-
-The script records the browser version, codec support, media errors, playback
-state, and Linux audio output information in `.local-logs/playback-*.json`.
-It observes the existing session without navigating the page.
-
-### No audio on YouTube (Ubuntu Server)
-
-Chrome plays audio directly through the system audio server. If there's no sound:
-
-```bash
-sudo apt install pulseaudio
-sudo usermod -aG audio $USER
-# Log out and back in, then:
-pulseaudio --start
-```
-
-### Chrome crashes
-
-If casty fails to start or Chrome crashes, try removing the browser cache:
-
-```bash
-rm -rf ~/.casty/browsers
-casty  # re-downloads Chrome automatically
-```
-
-To reset all settings and profile data:
-
-```bash
-rm -rf ~/.casty
-```
-
-## Acknowledgments
-
-Input and navigation fixes were adapted from [jjtseng93's fork](https://github.com/jjtseng93/casty),
-shared in [issue #5](https://github.com/sanohiro/casty/issues/5).
-
-## License
-
-MIT
+This fork retains the [MIT license](LICENSE).

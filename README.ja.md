@@ -40,15 +40,8 @@ ffmpeg 経由でカメラとマイクをキャプチャし、Google Meet や Zoo
 ## インストール
 
 ```bash
-npm install -g @sanohiro/casty
-casty
-```
-
-ソースから:
-
-```bash
-git clone https://github.com/sanohiro/casty.git
-cd casty && npm install
+git clone https://github.com/vroby65/casty.git
+cd casty && npm ci
 ./bin/casty
 ```
 
@@ -139,7 +132,7 @@ casty   # ホームページを開く
 
 ```json
 {
-  "homeUrl": "https://github.com/sanohiro/casty",
+  "homeUrl": "https://github.com/vroby65/casty",
   "searchUrl": "https://www.google.com/search?q=",
   "transport": "auto",
   "format": "auto"
@@ -148,7 +141,7 @@ casty   # ホームページを開く
 
 | キー | 説明 | デフォルト |
 |------|------|-----------|
-| `homeUrl` | スタートページ | `https://github.com/sanohiro/casty` |
+| `homeUrl` | スタートページ | `https://github.com/vroby65/casty` |
 | `headlessShellPath` | 外部の standalone headless shell の実行ファイル | 空（自動取得版） |
 | `searchUrl` | 検索エンジン URL | `https://www.google.com/search?q=` |
 | `transport` | 画像転送方式: `auto`, `file`, `inline` | `auto` (bcon/kitty→file、他→inline) |

@@ -27,9 +27,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sanohiro/casty.git"
+    "url": "git+https://github.com/vroby65/casty.git"
   },
-  "homepage": "https://github.com/sanohiro/casty",
+  "homepage": "https://github.com/vroby65/casty",
   "author": "Hironobu Sano",
   "license": "MIT",
   "type": "module",

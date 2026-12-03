@@ -53,16 +53,16 @@ test('tab and navigation rows act on the browser without forwarding toolbar clic
     const bar = startInputHandling(events, 10, 20, 1, loadKeyBindings(), () => {}, () => {}, tabs);
     events.emit('tabsChanged', [{ id: 'first', title: 'First' }, { id: 'second', title: 'Second' }], 'first');
     assert.ok(output.includes('\\x1b[1;1H') && output.includes('Casty — First'));
-    assert.ok(output.includes('\\x1b[2;1H') && output.includes('[x] * First') && output.includes('[x]   Second'));
+    assert.ok(output.includes('\\x1b[2;1H') && output.includes(' * First         [x]') && output.includes('   Second        [x]'));
     assert.ok(output.includes('\\x1b[3;1H') && output.includes('[←] [→]') && output.includes('[⌂]'));
     const input = str => process.stdin.emit('data', Buffer.from(str));
     const click = async (col, row) => {
       input('\\x1b[<0;' + col + ';' + row + 'M\\x1b[<0;' + col + ';' + row + 'm');
       await turn();
     };
-    await click(30, 2);
-    await click(2, 2);
     await click(26, 2);
+    await click(2, 2);
+    await click(43, 2);
     assert.deepEqual(actions, ['second', 'open', ['close', 'second']]);
     assert.deepEqual(calls, []);
     await click(2, 3);

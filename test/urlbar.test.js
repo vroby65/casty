@@ -58,7 +58,7 @@ test('gray toolbar rows keep their colors with blue and light gray tabs', () => 
   }, true);
 });
 
-test('tabs sit side by side with their full clickable width', () => {
+test('tabs sit side by side with close buttons at their right edge', () => {
   withBar(64, LONG_URL, ({ bar, capture }) => {
     const tabs = ['first', 'second', 'third'].map(id => ({ id, title: id }));
     const frame = capture(() => bar.setTabs(tabs, 'first'));
@@ -66,10 +66,27 @@ test('tabs sit side by side with their full clickable width', () => {
     const text = tabRow.replace(/\x1b\[[0-9;]*m/g, '');
     assert.equal(text.length, 64);
     assert.ok(!/[│|]/.test(text));
-    assert.equal(bar.tabAt(24).id, 'first');
-    assert.deepEqual(bar.tabAt(25), { id: 'second', action: 'tab_close' });
-    assert.equal(bar.tabAt(44).id, 'second');
-    assert.deepEqual(bar.tabAt(45), { id: 'third', action: 'tab_close' });
+    assert.equal(text.slice(4, 24), ' * first         [x]');
+    assert.equal(text.slice(24, 44), '   second        [x]');
+    assert.equal(text.slice(44, 64), '   third         [x]');
+    for (const [index, { id }] of tabs.entries()) {
+      const start = 5 + index * 20;
+      assert.equal(bar.tabAt(start).id, id);
+      assert.equal(bar.tabAt(start).action, undefined);
+      assert.equal(bar.tabAt(start + 16).action, undefined);
+      for (let col = start + 17; col < start + 20; col++) {
+        assert.deepEqual(bar.tabAt(col), { id, action: 'tab_close' });
+      }
+    }
+  }, true);
+});
+
+test('narrow tabs reserve space for close buttons after wide titles', () => {
+  withBar(14, LONG_URL, ({ bar, capture }) => {
+    const frame = capture(() => bar.setTabs([{ id: 'wide', title: 'あいうえお' }], 'wide'));
+    const [, tabRow] = frame.match(/\x1b\[2;1H(.+?)\x1b\[0m/);
+    assert.equal(tabRow.replace(/\x1b\[[0-9;]*m/g, ''), '[+]  * あい[x]');
+    assert.deepEqual(bar.tabAt(13), { id: 'wide', action: 'tab_close' });
   }, true);
 });
 

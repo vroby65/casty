@@ -94,6 +94,7 @@ import { loadKeyBindings } from '../lib/keys.js';
 import { loadConfig } from '../lib/config.js';
 import { startMedia } from '../lib/media.js';
 import { mouseTraceFile, traceMouse } from '../lib/trace.js';
+import { coalesceResize } from '../lib/resize.js';
 
 const bindings = loadKeyBindings();
 const url = toURL(options.url || config.homeUrl) || config.homeUrl;
@@ -476,10 +477,11 @@ async function main() {
 
   // SIGWINCH: Follow resize + font size changes
   // Debounce bursts and serialize resizing with tab changes.
+  const queueResize = coalesceResize(changeView, handleResize);
   let resizeTimer = null;
   process.on('SIGWINCH', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => changeView(handleResize), 150);
+    resizeTimer = setTimeout(queueResize, 150);
   });
   // Direct screenshot — bypasses screencast's capturing flag
   const screenshotOpts = { format: screenshotFormat, optimizeForSpeed: true, captureBeyondViewport: false };

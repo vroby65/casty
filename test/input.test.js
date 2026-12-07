@@ -304,12 +304,13 @@ test('native JavaScript dialogs can be answered while page input is blocked', ()
     process.stdout.write = value => { output += value; return true; };
     process.stdin.setRawMode = () => {};
     const client = new EventEmitter();
-    const answers = [], pageText = [];
+    const answers = [], pageText = [], pointer = [];
     let releasePress;
     client.send = async (method, params) => {
       if (method === 'Page.getNavigationHistory') return { entries: [], currentIndex: 0 };
-      if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
-        await new Promise(resolve => { releasePress = resolve; });
+      if (method === 'Input.dispatchMouseEvent') {
+        pointer.push(params);
+        if (params.type === 'mousePressed') await new Promise(resolve => { releasePress = resolve; });
       }
       if (method === 'Input.insertText') pageText.push(params.text);
       if (method === 'Page.handleJavaScriptDialog') {
@@ -322,31 +323,44 @@ test('native JavaScript dialogs can be answered while page input is blocked', ()
     const bar = startInputHandling(client, 10, 20, 1, {}, () => {}, () => {});
     bar.setUrl('https://example.com/');
     const input = str => process.stdin.emit('data', Buffer.from(str));
-    const open = async (type, message, defaultPrompt = '') => {
+    const release = '\\x1b[<0;12;1m';
+    const open = async (type, message, defaultPrompt = '', earlyRelease = false) => {
       releasePress = undefined;
-      input('\\x1b[<0;10;5M');
+      input('\\x1b[<0;10;5M' + (earlyRelease ? release : ''));
       await turn();
       assert.equal(typeof releasePress, 'function');
       output = '';
       client.emit('Page.javascriptDialogOpening', { type, message, defaultPrompt });
     };
     for (const [key, accept] of [['\\x1b', false], ['\\r', true]]) {
-      await open('confirm', 'Continue?\\n\\tCheck this \\x1b[2J');
+      pointer.length = 0;
+      await open('confirm', 'Continue?\\n\\tCheck this \\x1b[2J', '', !accept);
+      if (accept) input(release);
+      // No new press or unpaired/duplicate release leaks through the dialog.
+      input('\\x1b[<2;4;3M\\x1b[<2;4;3m' + release);
+      assert.deepEqual(pointer.map(e => e.type), ['mousePressed']);
       assert.match(output, /\\[Enter\\] OK  \\[Esc\\] Cancel  Continue\\? Check this/);
       assert.ok(!output.includes('\\x1b[2J'), 'terminal escape must be stripped');
       input('ignored');
       input(key);
       await delay(80);
       assert.deepEqual(answers.at(-1), { accept });
+      assert.deepEqual(pointer.map(e => [e.type, e.button, e.buttons]), [
+        ['mousePressed', 'left', 1], ['mouseReleased', 'left', 0],
+      ]);
+      assert.ok(pointer[1].x > pointer[0].x);
       assert.match(output, /https:\\/\\/example\\.com\\//);
     }
+    pointer.length = 0;
     await open('alert', 'One message');
     assert.match(output, /\\[Enter\\/Esc\\] OK.*One message/);
-    input('\\r');
+    input(release + '\\r');
     await turn();
     assert.deepEqual(answers.at(-1), { accept: true });
 
+    pointer.length = 0;
     await open('prompt', 'Your value?', '  あbc  ');
+    input(release);
     assert.match(output, /Your value\\?/);
     assert.ok(output.includes('  あbc  '));
     input('\\x1b[C');
@@ -355,14 +369,15 @@ test('native JavaScript dialogs can be answered while page input is blocked', ()
     await turn();
     assert.deepEqual(answers.at(-1), { accept: true, promptText: '  あbc  X' });
     assert.equal(bar.editing, false);
+    assert.deepEqual(pointer.map(e => e.type), ['mousePressed', 'mouseReleased']);
     await open('prompt', 'Your value?', '\\x1b[2Jinitial');
     assert.ok(!output.includes('\\x1b[2J'), 'terminal controls in the default must be stripped from display');
-    input('\\x15');
+    input(release + '\\x15');
     input('\\r');
     await turn();
     assert.deepEqual(answers.at(-1), { accept: true, promptText: '' });
     await open('prompt', 'Your value?', 'abc');
-    input('discard this');
+    input(release + 'discard this');
     input('\\x1b');
     await delay(80);
     assert.deepEqual(answers.at(-1), { accept: false });

@@ -218,3 +218,27 @@ test('URLs and status messages also stay on one line outside edit mode', () => {
     assert.equal(draw(() => bar.render()).text, '   あいうえ ');
   });
 });
+
+test('long modal text pages through wide characters and survives a terminal resize', () => {
+  const message = 'はじめ' + '本文'.repeat(42) + 'おわり';
+  withBar(20, LONG_URL, ({ bar, draw }) => {
+    bar.cancelEditing();
+    const row = action => draw(action).text;
+    const first = row(() => bar.setDialog({ type: 'alert', message }));
+    const total = Number(first.match(/1\/(\d+)/)?.[1]);
+    assert.ok(total > 2);
+    assert.match(first, /はじめ/);
+    const second = row(() => bar.scrollDialog('\x1b[C'));
+    assert.match(second, new RegExp('2/' + total));
+    assert.ok(!second.includes('はじめ'));
+    const last = row(() => bar.scrollDialog('\x1bOF'));
+    assert.match(last, new RegExp(total + '/' + total));
+    assert.match(last, /おわり/);
+    assert.equal(row(() => bar.scrollDialog('\x1bOH')), first);
+    process.stdout.columns = 240;
+    assert.ok(row(() => bar.render()).includes(message));
+    const leave = row(() => bar.setDialog({ type: 'beforeunload', message: 'Leave this page?' }));
+    assert.match(leave, /Cancel  Leave this page\?/);
+    bar.setDialog(null);
+  });
+});

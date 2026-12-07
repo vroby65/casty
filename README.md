@@ -37,6 +37,8 @@ In tmux, set `set -g allow-passthrough on` to let the terminal receive Kitty gra
 
 Run `./bin/casty` to open Home, or pass a URL as the first argument. Click an existing tab to select it, `[+]` to open a tab, or a tab's `[x]` to close it. The `[x]` on the title row quits Casty.
 
+Long page alerts and confirmations can be read with **← / →** (or **Home / End** for the first and last pages). **Enter** accepts, **Esc** cancels, and either closes an alert.
+
 Open `[⋮]` at the right of the address bar. Click an item or select it with the arrow keys and press Enter. Press Esc or click outside the menu to dismiss it.
 
 Click `[↻]` to reload or Shift-click it to reload without cache. Click `[×]` to stop a page that is loading.

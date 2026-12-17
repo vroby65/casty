@@ -1,8 +1,12 @@
-Run the test suite with:
+# Testing casty
+
+Use Node.js 22 or later. Run `npm install` from the repository root, then run the test suite.
 
 ```sh
 npm test
 ```
+
+For release testing, run the suite on Node.js 22, 24 and 26 with the browser and Kitty checks enabled as described below.
 
 The hover integration tests automatically use an installed casty-managed headless
 shell. To select another shell, set `CASTY_TEST_HEADLESS_SHELL`:
@@ -11,15 +15,25 @@ shell. To select another shell, set `CASTY_TEST_HEADLESS_SHELL`:
 CASTY_TEST_HEADLESS_SHELL=/path/to/chrome-headless-shell node --test test/hover.test.js
 ```
 
-To include the HTTP/WebSocket navigation and hint regressions, run the full
-suite with an explicit shell path:
+Set an explicit shell path to include navigation, hints, tabs, multi-window
+and media integration tests.
 
 ```sh
 CASTY_TEST_HEADLESS_SHELL=/path/to/chrome-headless-shell npm test
 ```
 
-The same command runs on macOS and Linux. If no managed shell or explicit path
-is available, the browser tests are skipped; they do not download a browser.
+On macOS and Linux, browser tests skip when their required shell is unavailable.
+The tests do not download a browser. To include the native Kitty parser test,
+set `CASTY_TEST_KITTY` to the kitty executable. For example, on macOS run
+
+```sh
+CASTY_TEST_KITTY=/Applications/kitty.app/Contents/MacOS/kitty \
+CASTY_TEST_HEADLESS_SHELL=/path/to/chrome-headless-shell npm test
+```
+
+The parser test checks six chunked transfers, one visible image after each
+transfer, reuse of two image IDs and release of both images on screen clear.
+It runs without opening a terminal window.
 
 The hover tests feed synthetic SGR pixel and cell reports into the production
 input handler, run the production CDP command queue and capture loop against a
@@ -36,6 +50,17 @@ captures after enlargement, shrinkage, and reset. Compositor metadata is checked
 as well as image pixels: taking a screenshot must not switch the viewport size.
 Viewport queue tests also check that input waits for both metrics and visible
 size updates, and that navigation restores the complete viewport.
+
+With an explicit shell, the tab regression also runs the CLI in an isolated
+profile. It decodes every inline page frame while opening, switching and
+closing two solid-color pages, and checks for a cleared display or an
+intermediate blank frame. The test also exercises background links, tabs
+opened by Chrome, per-tab confirmations, favicons, and tab-row clicks.
+
+The multi-window regression starts two CLIs simultaneously with the same
+profile. It checks site storage, popup ownership, simultaneous middle-clicks
+on identical links, conflicting bookmark edits, and Chrome's lifetime when
+a terminal quits or disconnects unexpectedly.
 
 These tests check the input-to-image bridge. Native terminal mouse reporting and
 Kitty rendering still require a check in the target terminal on its actual OS.
@@ -62,3 +87,297 @@ CASTY_TRACE_MOUSE=1 CASTY_TRACE_DIR="$PWD/.local-logs" ./bin/casty https://githu
 
 The stderr log and `casty-mouse-*.jsonl` trace are both saved in `.local-logs/`,
 which is ignored by Git. Standard output remains attached to the terminal.
+
+## End-to-end check in a real terminal (macOS)
+
+```sh
+npm run e2e -- [--terminal NAME] [outDir]
+npm run bench:transport -- [--terminal NAME] [--runs N] [outDir]
+npm run bench:actions -- [--terminal NAME] [--reps N] [outDir]
+npm run e2e:checks -- [--terminal NAME] [--only name,...] [outDir]
+```
+
+Choose `ghostty` (default), `kitty`, `wezterm`, `iterm` or `rio`. Install the
+managed headless shell first by running `./bin/casty` once. The local harness
+links to `~/.casty/browsers`. For example, run `npm run e2e:checks -- --terminal kitty`.
+
+`e2e` opens a terminal window running casty on a local test page and checks,
+from captures of that window only: the startup frame and selected transport, a
+click, scrolling without blank frames, resize, address-bar navigation, and
+quit. `bench:transport` runs casty with `CASTY_TRANSPORT=inline` and `file`
+alternately on a photo-like page and reports idle wheel-to-frame time, frame
+rate, and input lag while scrolling. `bench:actions` times hover, clicks,
+typing, PageUp/PageDown, hints, link navigation and back on a light, a
+photo-like and a busy (animated) page, split into input delivery (the page
+reports its event handler time) and the first frame after it.
+`e2e:checks` checks correctness: clicks land where targets are drawn (located
+in a capture of the window; error in CSS px) when idle, while frames come from
+the motion stream, after scrolling, resizing, kitty font size changes and
+back; drag selection, double click, copy, OSC 52 paste, a slider; hints
+(including more than 49 links, input focus and Esc); and the address bar
+(search, Japanese, long URLs, bookmarks, edit keys, click to place the cursor,
+paste/copy, emoji, resize while editing). In kitty it also reads the screen
+text over remote control.
+
+Local runs serve test pages locally and use a throwaway HOME with a separate
+profile, configuration and bookmarks. The checks save and restore clipboard
+text. OSC 52 reads depend on the terminal and its permissions.
+
+Input is injected through a pty relay (`scripts/e2e/relay.py`), so no
+Accessibility permission is needed and no keystrokes reach other apps. The
+terminal running the script needs the Screen Recording permission. The window
+takes focus while the check runs. Screenshots and reports go to `outDir`.
+
+### Inside tmux
+
+`--wrap tmux` (checks and actions) runs casty in a private tmux server with
+`allow-passthrough on`; `--tmux-conf 'set -g x y; ...'` adds options, e.g.
+`set -s set-clipboard on; set -s get-clipboard request` for OSC 52 reads on
+tmux 3.7 or later. See [tmux setup](../README.md#tmux) for earlier versions.
+Verified: Ghostty and kitty, status line off or at the bottom. A status line
+on top draws correctly, but the checks' screen analysis does not handle it.
+
+### Over SSH
+
+`--wrap ssh` runs casty on another machine (`--wrap ssh-tmux`: inside tmux
+there), configured by `CASTY_E2E_SSH`, `CASTY_E2E_SSH_KEY`,
+`CASTY_E2E_SSH_KNOWN_HOSTS`, `CASTY_E2E_SSH_SHARE=/local=/remote` (a folder
+both sides see, for logs and traces), optional `CASTY_E2E_SSH_WORK` (a folder
+inside it) and `CASTY_E2E_SSH_HOSTIP` (this machine as the remote sees it; the
+test pages are served there). The remote HOME is a copy in its /tmp. Alt goes
+as an ESC prefix (a terminal set to send Option as Alt).
+
+## bcon in a Parallels VM (manual driver)
+
+The guest mounts `~/Projects` as `~/prj`, so it runs this working tree.
+Keys come from the host via `prlctl send-key-event` (see bcon's
+`tests/automation/prl_checks.py`); screens via `prlctl capture`.
+
+To check history navigation through the VM window, use a bcon build with
+side-button and horizontal scroll support. Open three linked pages so a
+double navigation is visible. For example, start with the command below,
+follow “Browse the first website”, then “hypermedia”.
+
+```sh
+CASTY_TRANSPORT=inline ./bin/casty http://info.cern.ch/
+```
+
+From the third page, the mouse's Back button should show “World Wide Web”,
+and Forward should return to “What is HyperText”. Repeat with a horizontal
+scroll over the page and over the address bar. Check both the URL and the
+heading after each gesture. Right-click the address bar and select Back to
+check the menu. macOS-generated scroll events exercise the Parallels input
+path. Use a physical trackpad to check how finger lift and momentum feel.
+
+For the mouse, `scripts/e2e/bcon-mouse.py` runs in the guest and creates a
+uinput absolute pointer, which bcon reads through libinput like a real mouse.
+Start it once on the bcon VT (root only to create the device, then it drops to
+the invoking user):
+
+```sh
+sudo -b python3 -I -B ~/prj/casty/scripts/e2e/bcon-mouse.py ~/prj/bcon/work/prl/mouse
+```
+
+The host appends commands (`move X Y`, `down`, `up`, `wheel N`, `sleep MS`,
+`quit`) to `mouse/cmd` and waits for the count in `mouse/ack`. Page state can
+be read with a second CDP client started in the guest next to casty, and
+timings from `CASTY_TRACE_MOUSE=1`.
+
+## bcon in QEMU
+
+Use an x86-64 Linux host with bcon's QEMU test dependencies, a standalone
+Node.js 22+ binary on PATH that runs in Debian 13, and an npm install of
+casty. The benchmark also needs FFmpeg with libvpx. The runner looks for
+`../bcon` or the checkout named by `BCON_DIR`. Prepare bcon's cached guest
+once following its `tests/automation/README.md`. For the default layout run
+
+```sh
+(cd ../bcon && tests/automation/qemu/test --only casty)
+npm run e2e:bcon
+npm run bench:bcon
+npm run bench:bcon -- file shm shm file
+```
+
+Each invocation builds release bcon and boots a disposable overlay with
+external networking disabled. Only the overlay enables bcon's
+`allow_kitty_remote`. The runner uploads the working tree, ws and host Node
+binary and uses the guest's Chromium Headless Shell. Both commands accept a
+sequence of transports and default to `file shm`. They verify the selected
+transport in bcon's log and check for leftover shared memory after exit.
+For `file`, expect a path under `/dev/shm/casty-*/` and a regular file read.
+For `shm`, expect a POSIX name such as `/casty-…`. Both use tmpfs on Linux.
+Screenshots, logs and benchmark JSON go under `work/qemu-*/`.
+
+The interaction test clicks a form, submits text, checks the HTTP request
+and verifies the displayed page after back and forward navigation.
+
+The benchmark plays a local 1280×720 VP8 WebM at 60 fps in a 1000×720
+viewport. It decodes a counter and its complement from QEMU screenshots,
+counting distinct frames observed during four seconds of video. Sampling
+can miss displayed frames. Check the elapsed host time alongside the count
+to detect slow playback. A separate test alternates two pre-encoded JPEGs
+with 30 warmups and 300 timed transfers. `send` measures casty's synchronous
+sendFrame call including base64 decoding. `ack` measures from the same start
+until the terminal's DA1 reply. DA1 confirms parsing and does not measure
+physical display latency.
+
+### Example measurements
+
+KVM, four vCPUs, bcon 2685d8c, Node 24.18.0 and Chromium 156.0.8078.149.
+The control used the same transport code with `lib/browser.js` from b12bfa2.
+The updated runs used the order `file shm shm file`.
+
+| Capture | Transfer | Frames observed out of 240 | Median JPEG send | Median DA1 round trip |
+|---|---|---:|---:|---:|
+| Control | file | 78 | 220 µs | 6.89 ms |
+| Control | shm | 79 | 215 µs | 6.99 ms |
+| Sustained JPEG stream | file | 239, 240 | 281, 254 µs | 7.64, 7.44 ms |
+| Sustained JPEG stream | shm | 240, 240 | 320, 302 µs | 8.08, 7.86 ms |
+
+Keeping the direct stream active during playback delivered almost every
+frame in this fixture. Shared memory showed no consistent speed advantage.
+These results cover synthetic video in the guest. YouTube, other resolutions
+and other terminals can have different bottlenecks.
+
+### Linux desktop terminals in QEMU
+
+The same bcon checkout provides the Weston test environment for Ghostty,
+WezTerm, kitty and Rio. The first run downloads and caches the desktop
+guest layers if absent. Each terminal runs the local casty checkout and
+guest Chromium in its own disposable Linux VM with software rendering.
+
+```sh
+npm run e2e:linux
+npm run bench:linux
+# Select specific terminals or repeat a transport
+bash scripts/qemu/run.sh --term kitty ghostty
+bash scripts/qemu/run.sh --bench shm file shm --term rio
+```
+
+By default each desktop terminal runs twice. The runner checks casty's
+`frame-sent` traces for the requested `file` and `shm` modes. An explicit
+`auto` run on these Linux images expects `shm`.
+An unexpected fallback fails the test. The interaction test checks a form
+submission, the HTTP request and back navigation using QEMU screen captures.
+The benchmark uses the same numbered video as the console test. Desktop
+terminals use PNG, so the bcon-specific JPEG replay is omitted. Results in
+`work/qemu-*/<terminal>/` include the version, terminal grid, selected
+transport and, for playback, the observed frame numbers and timestamps.
+Compare results from an otherwise idle host. Guest software rendering and
+screen sampling can both limit the observed rate.
+
+One sequential run with the sustained PNG stream on Linux, four KVM vCPUs,
+Chromium 156.0.8078.149 and a 1024×768 virtual display yielded the following
+counts. Each rate is the number of distinct visible frames divided by four
+seconds of source video. Both transports passed form submission and back
+navigation in all four terminals.
+
+| Terminal | Grid | Auto (file) | Shared memory |
+|---|---:|---:|---:|
+| Ghostty 1.4.0 | 102×40 | 29.00 fps | 30.75 fps |
+| WezTerm 20240203 | 100×39 | 17.25 fps | 16.75 fps |
+| kitty 0.41.1 | 102×40 | 26.50 fps | 27.75 fps |
+| Rio 0.5.32 | 100×37 | 51.00 fps | 53.50 fps |
+
+A single run cannot establish a transport speedup. The terminal grids,
+renderers and capture formats also differ from the bcon console test.
+
+## macOS shared memory
+
+On an Intel or Apple Silicon Mac with Node 22+ and Python 3, run
+
+```sh
+npm install --ignore-scripts --include=optional
+CASTY_TEST_MAC_SHM=1 node --test test/mac-shm.test.js
+```
+
+The test reopens the probe and a 1 MiB unaligned payload from Python via
+`shm_open` and `mmap`. It verifies the bytes and checks both terminal-side
+unlink and sender cleanup. Python is used only for this independent reader.
+The PR workflow runs the test on both Mac architectures.
+
+To test an actual local terminal, try the same page with both commands.
+
+```sh
+CASTY_TRANSPORT=file ./bin/casty https://example.org
+CASTY_TRANSPORT=shm ./bin/casty https://example.org
+```
+
+Check the startup diagnostic for `transport=shm`. If needed, enable
+`CASTY_TRACE_MOUSE=1` and check the `transport` field of `frame-sent`.
+Try a scroll, a tab switch, a resize and a video. Record the Mac architecture,
+Node and terminal versions, selected transport and any blank or stale frames.
+A successful fallback to inline or file does not verify shared memory support.
+Use `CASTY_TRANSPORT=auto` to test selection at startup. Direct SSH and SSH with
+tmux force inline even for explicit file or shm. Only Herdr and Zellij use the local rules over SSH.
+With a simulated `SSH_CONNECTION` on macOS, casty selected `shm` in Herdr
+0.9.5 and `file` in Zellij 0.46.1. Both sent inline Kitty graphics to kitty
+0.45.0, as verified by capturing the outer PTY stream.
+
+### Apple M1 terminal results
+
+Tested casty `c9c97e5` on macOS 27.2.1 with Node 24.1.0 and Chrome Headless
+Shell 159.0.8154.59. All five terminals passed startup, click, scrolling
+without blank frames in the samples, resize and restore, address bar navigation
+and quit with both modes listed below. Window captures also showed the video
+in a new tab and the original canvas after switching back.
+
+WezTerm replied `ERROR:Device not configured (os error 6)` to the shared
+memory probe. The inline row is an explicit comparison. With the current
+startup policy, `auto` selected file for all 19 frames in the WezTerm
+interaction test and shared memory in the other four terminals. Forced
+`shm` exited with status 1 in WezTerm before opening a page.
+Each run checked the startup diagnostic
+and the transport of every sent frame.
+
+| Terminal | Terminal pixels | Mode | Scroll fps | Video fps | Input lag | Frame files |
+|---|---:|---|---:|---:|---:|---:|
+| iTerm2 3.7.9 | 2200×1408 | `file` | 9.9 | 13.2 | 75 ms | 263.9 MB |
+|  | 2200×1408 | `shm` | 9.2 | 14.0 | 62 ms | 0.0 MB |
+| Ghostty 1.4.0 | 1568×990 | `file` | 19.0 | 20.0 | 32 ms | 257.5 MB |
+|  | 1568×990 | `shm` | 19.3 | 19.8 | 35 ms | 0.0 MB |
+| kitty 0.45.0 | 1870×1056 | `file` | 11.2 | 15.5 | 59 ms | 204.0 MB |
+|  | 1870×1056 | `shm` | 12.2 | 15.2 | 45 ms | 0.0 MB |
+| WezTerm 20240203-110809-5046fc22 | 1870×1184 | `file` | 4.7 | 10.5 | 47 ms | 115.1 MB |
+|  | 1870×1184 | `inline` | 5.2 | 10.2 | 98 ms | 0.0 MB |
+| Rio 0.5.32 | 1776×1056 | `file` | 18.9 | 18.7 | 38 ms | 284.1 MB |
+|  | 1776×1056 | `shm` | 19.2 | 19.5 | 40 ms | 0.0 MB |
+
+Each row is one run. Compare modes within a terminal since the same requested
+110×32 grid produced different pixel sizes. Scroll and video rates count PNG
+frames sent by casty over separate four-second intervals. The Linux tests
+above count distinct frames visible on screen. The scroll test sends a wheel
+report every 50 ms over a noisy canvas. Input lag is the median time from
+injecting a click to casty processing its mouse report while scrolling.
+The video test opens a local 1280×720, 30 fps VP8 clip in a new tab and
+allows three seconds for startup before counting frames.
+
+Shared memory avoids writing each PNG to a temporary file. The frame files column
+estimates the PNG data written across the entire run, including startup and
+tab switches, from the base64 lengths in `frame-sent` traces. It excludes
+browser caches, logs and other writes. Physical SSD writes and drive wear
+were not measured. These short runs cannot establish a consistent speedup.
+
+#### Reproduce the Mac measurements
+
+Use the [real terminal setup](#end-to-end-check-in-a-real-terminal-macos)
+and FFmpeg with libvpx. Set `terminal` to `iterm`, `ghostty`, `kitty`,
+`wezterm` or `rio`. Use a fresh output directory for each trial.
+
+```sh
+terminal=kitty
+out=$(mktemp -d)
+ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -t 5 \
+  -c:v libvpx -threads 3 -deadline realtime -cpu-used 8 -b:v 2M "$out/test.webm"
+node scripts/e2e/run.mjs --terminal "$terminal" --transport file "$out/file"
+node scripts/e2e/run.mjs --terminal "$terminal" --transport shm "$out/shm"
+node scripts/e2e/bench.mjs --terminal "$terminal" --runs 1 \
+  --transports file,shm --video "$out/test.webm" "$out/bench"
+```
+
+For the tested WezTerm build, replace `--transport shm` with
+`--transport auto --expect file` and use `--transports file,inline` for timing.
+On the other four builds, use `--transport auto --expect shm` to test selection.
+The benchmark rejects unexpected transfer changes. With `--video` it skips
+the idle wheel trials. Inspect the saved `-video.png` and `-back.png` captures
+for the test pattern and the restored canvas.

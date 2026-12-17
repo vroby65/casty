@@ -10,6 +10,12 @@ Remote desktop-like architecture: Chrome renders everything, casty bridges scree
 - Keep code concise and idiomatic
 - Prefer performance and readability
 
+## README guidelines
+
+- Keep README.md and README.ja.md concise and in sync. Write for users deciding whether casty works for them, how to set it up, and how to fix problems.
+- Use a table for compatibility. Put the observed result in its own column and keep setup instructions or limitations in the notes column. Do not repeat the table in prose.
+- Keep implementation details, protocol internals, and design rationale in CLAUDE.md. Put test procedures and detailed measurements in test/README.md. Link to them when useful.
+
 ## Architecture
 
 ```
@@ -23,44 +29,95 @@ Chrome (headless-shell)      casty                Terminal (Ghostty/bcon/kitty)
 
 Key points:
 - Chrome does all rendering, JS execution, and WebRTC
-- casty is just a screen + input bridge (~2300 lines)
+- casty bridges screen frames and input events
 - Raw CDP via `ws` package (no Playwright runtime dependency)
 - `Runtime.enable` must never be sent (breaks Google login)
 
 ## Requirements
 
+- macOS, Linux, or Windows via WSL 2 (native Windows is not supported:
+  Unix socket, SIGWINCH, bash installer)
 - **Kitty graphics protocol** — bcon, kitty, Ghostty, etc.
-- Node.js >= 18
-- `unzip` (for Chrome auto-install)
+- Node.js >= 22
+- Bash, plus `curl` and `unzip` for managed installs on macOS and x64 Linux, or `npx` on ARM64 Linux
 - chrome-headless-shell (auto-downloaded), or an explicitly selected external headless shell
+
+## Dependency updates
+
+- Pin direct runtime and optional dependencies to exact versions in `package.json`.
+  Keep both Darwin Koffi packages on the same release.
+- Review updates on the first Monday of each month and before publishing casty.
+  Check upstream release notes, advisories, new dependencies and install scripts.
+  For routine updates, wait at least seven days after publication and use a
+  reviewed PR. Skip releases with no benefit to casty.
+- Assess security fixes and Node.js compatibility regressions immediately.
+  Ship an expedited fix when needed, without waiting for the monthly review
+  or the seven-day window.
+- Test existing pins first when a Node.js major ships. Weekly macOS CI checks
+  Node.js 22 and the latest stable release on Apple Silicon and Intel.
+
+Before adopting a candidate, including an urgent fix:
+
+1. Compare the candidate with the pinned release. Verify the upstream source
+   and npm release, inspect the package diff and investigate unexpected
+   changes to maintainers, scripts or bundled binaries.
+2. Test in a clean checkout with the proposed pins. Run
+   `npm install --ignore-scripts --omit=optional`, `npm audit` and `npm test`
+   on Linux. Verify the macOS CDP and shared memory CI checks with optional
+   packages installed. For Koffi changes, also check macOS fallback with
+   optional packages omitted.
+3. Record the reason, upstream release or advisory, tested versions, results
+   and relevant skips in the PR. Merge only after review and passing checks.
+   If a regression or suspicious change remains unexplained, keep the
+   existing pins and document the issue.
 
 ## Files
 
 ```
+bin/casty            Shell wrapper for casty.js and host-invoked browser installer
 bin/casty.js         Entry point, terminal setup, main loop
+lib/cli.js           Command-line options
 lib/browser.js       CDP browser control, hybrid frame capture, stealth patches
 lib/cdp.js           Lightweight CDP WebSocket client
 lib/chrome.js        Chrome binary detection and process launch
-lib/input.js         Keyboard/mouse input handling, key bindings, clipboard
-lib/kitty.js         Kitty graphics protocol output (file/inline transfer)
-lib/urlbar.js        Address bar (always visible on line 1)
+lib/window-host.js   Shared Chrome lifetime, tab ownership, media and settings writes
+lib/window-session.js Private terminal-to-host socket and per-tab CDP routing
+lib/downloads.js     Host-side renaming of GUID-named downloads
+lib/media.js         Camera/mic capture via ffmpeg, WebSocket relay to pages
+lib/terminal-input.js  Window-level terminal input decoding, paste and clipboard replies
+lib/terminal-text.js Control-character stripping for displayed text
+lib/input.js         Tab-level keyboard/mouse handling and key bindings
+lib/click.js         Trusted clicks for hint mode
+lib/swipe.js         Horizontal wheel history navigation at scroll edges
+lib/kitty.js         Kitty graphics protocol output (file/shm/inline transfer)
+lib/mac-shm.js       Experimental POSIX shm via prebuilt Darwin Koffi bindings
+lib/urlbar.js        Address row, browser menu, and page dialogs
+lib/tabbar.js        Tab row layout and hit testing
+lib/tab-art.js       Tab row images (curves, default icon)
 lib/hints.js         Vimium-style hint mode (Alt+F)
+lib/internal-pages.js  casty://bookmarks and casty://settings server
+lib/pages/           Built-in page HTML/CSS/JS and setting validation
+lib/page-data.js     Revision-checked writes of settings and bookmarks
 lib/config.js        Config loading (~/.casty/config.json)
+lib/watch-config.js  config.json change watching
 lib/keys.js          Key binding config (~/.casty/keys.json)
 lib/bookmarks.js     Bookmark search (~/.casty/bookmarks.json)
+lib/trace.js         Opt-in mouse diagnostics
 ```
 
 ## Key Bindings (default)
 
-| Key       | Action        |
-|-----------|---------------|
-| Ctrl+Q    | Quit          |
-| Alt+Left  | Back          |
-| Alt+Right | Forward       |
-| Alt+L     | Address bar   |
-| Alt+C     | Copy          |
-| Ctrl+V    | Paste         |
-| Alt+F     | Hint mode     |
+| Key                 | Action                          |
+|---------------------|---------------------------------|
+| Ctrl+Q              | Close window                    |
+| Ctrl+C              | Close window, or cancel UI      |
+| Alt+Left / Right    | Back / Forward                  |
+| Ctrl+T / Ctrl+W     | New tab / Close tab             |
+| Alt+Up / Down       | Previous / next tab (also Ctrl+PageUp / PageDown) |
+| Alt+L               | Address bar                     |
+| Alt+C               | Copy                            |
+| Ctrl+V              | Paste                           |
+| Alt+F               | Hint mode                       |
 
 Customizable via `~/.casty/keys.json`.
 
@@ -68,41 +125,144 @@ Customizable via `~/.casty/keys.json`.
 
 ### Hybrid Frame Capture
 
-Screencast (1/4 resolution) is used only as a change-detection trigger.
+Screencast (1/4 resolution) is used as a change-detection trigger while idle.
 `Page.captureScreenshot` delivers full DPR-aware frames (~12fps).
-Screencast ignores DPR, so using it directly produces blurry output.
+A size-capped screencast is CSS-resolution and blurry, but an uncapped PNG
+screencast (maxWidth/maxHeight 4096) is DPR-aware and pixel-identical to
+captureScreenshot, except that it can be one row taller.
+
+Motion mode: on any page input (keys, clicks, scroll, drag, pointer movement,
+hints, address-bar and history navigation; noteMotion), the screencast
+is restarted (stop first: Chrome refuses a second start) as an uncapped stream
+in the capture format, and its frames are shown directly, acked after the
+write. No captures run or are shown meanwhile (running both slows both). With JPEG
+or Linux file/shm transfers, six changes at most 100 ms apart also start or
+extend motion mode for video. 2 s
+after the last input or burst of changes the 1/4 detection stream returns, and once it runs one
+capture restores the exact frame (its first frame is not skipped: it may
+show a change painted after that capture). A screencast started at the same moment as a
+navigation never delivers frames, so casty-initiated navigation awaits
+noteMotion() (the stream switch) before navigating.
+Resize: a lone SIGWINCH (font size change) is handled at once, bursts are
+debounced; an unchanged geometry is skipped (kitty signals twice). Text is
+erased with ED 0, which keeps the old image (ED 2 deletes images), and the
+screencast restarts in motion mode, so the old frame stays until the first
+new one replaces it (kitty: ~270 -> ~80 ms from the font change, no black). Measured in Ghostty on a photo-like page
+(`npm run bench:transport`): 5.5 -> 20 fps while scrolling, click lag while
+scrolling 170 -> 32 ms, a single wheel notch after idle 149 -> 116-122 ms.
 Chrome's native scale is fixed at launch. Startup and resize use the same
 viewport update: emulation scale is current DPR / native DPR, and visible size
 is the floored CSS viewport multiplied by that scale. This matches screenshot
 capture geometry and prevents hover from shifting during capture. Screenshot
 capture, pointer input, and viewport changes are serialized.
 
+### Startup
+
+- Terminal size query (CSI 16t/14t) is followed by DA1 (CSI c). Terminals reply
+  in order and practically all answer DA1, so its reply ends the wait instead of
+  the 1 s timeout. A 50 ms grace covers out-of-order replies and terminals that
+  skip DA1 (a received cell size is always kept). tmux answers DA1 itself, so
+  there the sentinel (startup only) is wrapped in passthrough for the outer terminal.
+- Each terminal is a window. A detached host starts one Chrome per profile and assigns new page targets to their originating window. Each terminal streams its own active tab directly. Closing the last window shuts down Chrome.
+- If a managed shell is installed, the daily update check runs detached. Explicitly selected shells skip installation and updates.
+
 ### Stealth Patches
 
 Injected via `Page.addScriptToEvaluateOnNewDocument` (no `Runtime.enable`).
 Hides headless signals: plugins, mimeTypes, languages, window.chrome,
 WebGL renderer, Permissions API, navigator.connection.
-UA is unified to macOS Chrome with matching platform string.
+The UA and platform match the host OS (macOS or Linux, including WSL 2).
 
 ### Kitty Graphics
 
-Two transfer modes:
+Three transfer modes:
+- **Shared memory (t=s)**: POSIX shared memory on Linux and macOS.
 - **File transfer (t=f)**: fast, sends file path only (bcon, kitty)
-- **Inline (t=d)**: sends base64 data in 4096B chunks (Ghostty, others)
+- **Inline (t=d)**: sends base64 data in 4096B chunks (SSH, others)
 
-Adaptive format: JPEG during rapid updates, PNG refinement after idle (bcon file transfer).
+Herdr and Zellij read images locally and handle their own client links.
+Only nonempty `HERDR_PANE_ID` or `ZELLIJ` (including `0`) override SSH detection.
+Otherwise, SSH indicators (`SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`) force inline for
+that window, including explicit file/shm settings. When these are absent in a
+tmux pane, check the session's SSH_CONNECTION at startup to catch SSH attaches
+to a pre-existing shell. The shared Chrome host does not decide the transport.
+
+Locally `CASTY_TRANSPORT` overrides the saved setting. `auto` probes shm and
+file using separate IDs before one DA1 sentinel (bcon assumes file support).
+Prefer shm, then file, then inline. Linux file mode prefers a private directory
+under /dev/shm on tmpfs. Probe both file locations when available, even for
+forced file mode, except on bcon. Retry a failed tmpfs write in the system
+temp directory and keep using that location without changing the transport.
+Select the transport once at startup. Explicit modes
+never fall back. Forced shm requires a successful probe before Chrome starts.
+On macOS load only the architecture-specific optional Koffi prebuild when
+probing shm. Never invoke a compiler during install.
+
+tmux (needs `allow-passthrough on`): graphics, the probe and its sentinel go
+through DCS passthrough, and tmux delivers the outer terminal's replies, so
+local tmux gets file transfer (inline through tmux stalls for seconds on busy
+pages). Each frame carries its own cursor move inside the passthrough, in outer
+coordinates from `tmux display` (pane offset, top status line), refreshed on
+resize: tmux syncs the outer cursor only when it redraws. OSC 52 writes also go
+through passthrough (tmux drops them by default); reads stay plain, since tmux
+consumes the outer reply. With `set-clipboard on`, tmux 3.3–3.6 returns its paste
+buffer. On tmux 3.7+, add `get-clipboard request` to query the outer terminal.
+
+Adaptive format: JPEG during rapid updates, PNG refinement after idle (bcon file/shm transfer).
 Other terminals and inline transfers always use PNG (Kitty protocol has no JPEG format code).
 Alternate image IDs preserve the old frame until the new frame is transferred.
+The old frame loses only its placement (`d=i`); the next transmit of that id
+replaces its data. Rio lowers its image memory count only on such a
+replacement: freeing with `d=I` made it evict the new frame after ~320 MB.
 Slow output retains only the latest pending frame.
+Flow control: each frame is followed by DA1 (`CSI c`), and the next frame
+waits for its reply (file/shm: 1 in flight, inline: 2, so SSH is not capped at one
+frame per round trip; 1 s timeout). After 3 unanswered, or when startup saw
+no DA1 reply, frames stop waiting and DA1 is only a probe every 2 s; any reply
+resumes waiting. A size query holds frames and skips the replies of frames
+already in flight before taking a DA1 reply as its sentinel.
+WezTerm decodes and SHA-256-hashes every PNG on its parser thread (~70 ms
+per Retina frame) and sends no OK for `a=T,i=`, so without this frames queued
+for seconds. Quit collects the last reply while stdin is still raw.
+
+iTerm2: CSI 16t/14t are in points. `OSC 1337;ReportCellSize` (sent to every
+terminal; iTerm2 and WezTerm answer) adds the scale, applied only when CSI 16t
+equals the reported points. Terminal names are not checked (policy: detect by
+reply; only bcon's JPEG/file and Ghostty's pixel mouse use TERM_PROGRAM).
+It draws Kitty images from the window edge, ignoring the side margin
+((14t width - cols x cell) / 2), so cell clicks are shifted by that margin.
+The margin is a fixed preference: a window wider than its cells keeps the last
+plausible value (at most two cells).
 
 ### Input
 
-- SGR 1006 mouse protocol for clicks, drag, scroll
-- Pending motion and wheel reports are coalesced; stale wheel reports are discarded
+- SGR 1006 mouse reports for clicks, drag and scroll. Ghostty outside tmux also uses pixel coordinates (1016).
+- Pending motion and wheel reports are coalesced (same-direction wheel deltas add up, max 300 px); stale wheel reports are discarded
+- A wheel report scrolls 100 CSS px (a notch), or one terminal row (config `scrollStep`,
+  `auto` = row when macOption):
+  trackpads send one report per line of travel (Ghostty ~300/s on a flick,
+  iTerm2 ~110/s, WezTerm at most one per frame, its delta dropped)
+- Axis lock: within a gesture (250 ms gap) only the axis most of its reports
+  use passes; WezTerm and Ghostty interleave stray sideways reports
+- On macOS, `:where(:root) { overscroll-behavior-y: none }` (adopted sheet,
+  top frame) stops the rubber band, which bounced on every wheel past an edge
 - Quit bypasses the input queue; page clicks cancel address-bar editing
-- macOS Option key: Unicode chars mapped back via rawBindings
-- Linux: ESC prefix buffering (50ms) for split Alt+Key sequences
-- OSC 52 for clipboard read/write
+- Mac Option key: Unicode chars and legacy ESC b/f arrows are mapped via rawBindings.
+  Explicit key bindings take priority when the terminal sends identical bytes for
+  Option+F and Option+Right. These fallbacks are enabled on macOS by default.
+  Use `--mac-option` over SSH from a Mac.
+- Each casty window decodes its stdin stream once, across tab switches. An ambiguous
+  Esc prefix has a single 50 ms deadline for distinguishing a key from a split sequence.
+  Pending keystrokes belong to the document, editor, menu or dialog that received them.
+  A focus change invalidates the old keystroke while the decoder still consumes the
+  complete sequence. A mouse release finishes the original press. Paste stays attached
+  to the field or document where it began.
+- OSC 52 clipboard reads allow time for terminal permission prompts without blocking input.
+- Printable ASCII is sent as key events (US-layout virtual key codes) so page
+  shortcuts see keydown; other text uses `Input.insertText`
+- Esc also calls `exitFullscreen` (headless has no browser UI to do it)
+- The emulated screen equals the viewport (headless default screen is tiny,
+  which breaks fullscreen players and looks like headless)
 
 ## Usage
 

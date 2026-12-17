@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Settings</title>
+  <link rel="stylesheet" href="page.css">
+  <script type="module" src="page.js"></script>
+</head>
+<body>
+  <nav aria-label="Casty"><span class="brand">casty</span><a href="bookmarks">Bookmarks</a><a href="settings" aria-current="page">Settings</a></nav>
+  <main>
+    <header><h1>Settings</h1><button id="save" class="primary" form="settings" disabled>Save changes</button></header>
+    <p id="status" role="status"></p>
+    <form id="settings" novalidate>
+      <fieldset><legend>Browsing</legend>
+        <label>Home page<input name="homeUrl" required spellcheck="false" aria-describedby="home-help"></label>
+        <p id="home-help" class="hint">Opens when you start casty without a URL or choose New tab.</p>
+        <label>Search URL prefix<input name="searchUrl" type="url" required spellcheck="false" aria-describedby="search-help"></label>
+        <p id="search-help" class="hint">Address bar searches append your search terms to this URL.</p>
+        <label>Browser language<input name="language" required placeholder="en-US" spellcheck="false" aria-describedby="language-help"></label>
+        <p id="language-help" class="hint">New casty windows ask sites for this language, such as ja-JP for Japanese.</p>
+        <label class="check"><input type="checkbox" name="media" aria-describedby="media-help">Enable camera and microphone for WebRTC</label>
+        <p id="media-help" class="hint">With ffmpeg installed, sites can ask to use each device. Close all casty windows and reopen casty to apply changes.</p>
+      </fieldset>
+      <details><summary>Advanced settings</summary>
+        <fieldset><p class="hint">The defaults work for most setups. Changes apply to new casty windows.</p>
+          <label>Chrome Headless Shell path<input name="headlessShellPath" placeholder="Use the managed browser" spellcheck="false" aria-describedby="shell-help"></label>
+          <p id="shell-help" class="hint">Leave empty to use the browser casty installs. To switch builds, save the path, close all casty windows, then reopen casty.</p>
+          <div class="pair">
+            <div>
+              <label>Image transfer<select name="transport" aria-describedby="transfer-help"><option value="auto">Automatic (recommended)</option><option value="file">File</option><option value="inline">Inline</option></select></label>
+              <p id="transfer-help" class="hint">File requires the terminal to read casty’s temporary files.</p>
+            </div>
+            <div>
+              <label>Capture format<select name="format" aria-describedby="format-help"><option value="auto">Automatic (recommended)</option><option value="png">PNG</option><option value="jpeg">JPEG</option></select></label>
+              <p id="format-help" class="hint">With local bcon file or shared memory transfer, Automatic and JPEG use JPEG during motion and PNG when idle. Choose PNG for lossless motion. Other terminals and all inline transfers use PNG.</p>
+            </div>
+          </div>
+          <label>Mouse tracking<select name="mouseMode" aria-describedby="mouse-help"><option value="1003">Hover and drag (recommended)</option><option value="1002">Drag only</option></select></label>
+          <p id="mouse-help" class="hint">Drag only reduces pointer updates and disables hover menus. Clicks, scrolling, and dragging work in both modes.</p>
+          <label>Scroll step<select name="scrollStep" aria-describedby="scroll-help"><option value="auto">Automatic (recommended)</option><option value="line">One line (trackpad)</option><option value="notch">100 px (mouse wheel)</option></select></label>
+          <p id="scroll-help" class="hint">How far each scroll report from the terminal moves the page. Trackpads send one report per line of travel, so 100 px moves too far. Automatic uses one line on macOS and 100 px elsewhere.</p>
+        </fieldset>
+      </details>
+      <button type="button" id="defaults" disabled>Restore defaults</button>
+    </form>
+    <section class="cache">
+      <h2>Browser cache</h2>
+      <p>Remove cached images and files for all sites. Cookies, logins, site storage, and bookmarks are kept.</p>
+      <button id="clear" aria-expanded="false" aria-controls="cache-confirm">Clear cache…</button>
+      <div id="cache-confirm" class="inline-confirm" hidden>
+        <span>Clear cached images and files for all sites?</span>
+        <button id="confirm-clear" class="danger">Clear cache</button><button id="cancel-clear" data-cancel-confirmation>Cancel</button>
+      </div>
+      <p id="cache-status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

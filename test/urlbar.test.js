@@ -1,33 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { UrlBar } from '../lib/urlbar.js';
+import { UrlBar, charWidth, textWidth, padEndByWidth } from '../lib/urlbar.js';
 
 const LONG_URL = 'https://example.com/abcdefghijklmnopqrstuvwxyz0123456789';
 
-function withBar(cols, url, run, withTabs = false) {
+function withBar(cols, url, run) {
   const originalWrite = process.stdout.write;
   const originalColumns = process.stdout.columns;
-  const bar = new UrlBar(withTabs);
+  const bar = new UrlBar();
   let output = '';
   process.stdout.columns = cols;
   process.stdout.write = chunk => { output += chunk; return true; };
-  const capture = action => {
+  const draw = action => {
     output = '';
     action();
-    return output;
-  };
-  const draw = action => {
-    const frame = capture(action);
-    const positions = [...frame.matchAll(/\x1b\[1;(\d+)H/g)];
+    const positions = [...output.matchAll(/\x1b\[1;(\d+)H/g)];
     return {
-      text: frame.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''),
+      text: output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''),
       col: Number(positions.at(-1)?.[1]),
     };
   };
   try {
     bar.currentUrl = url;
     const initial = draw(() => bar.startEditing());
-    run({ bar, draw, initial, capture });
+    run({ bar, draw, initial });
   } finally {
     bar.cancelEditing();
     process.stdout.write = originalWrite;
@@ -36,58 +32,105 @@ function withBar(cols, url, run, withTabs = false) {
   }
 }
 
-test('gray toolbar rows keep their colors with blue and light gray tabs', () => {
-  withBar(80, LONG_URL, ({ bar, capture }) => {
-    bar.cancelEditing();
-    bar.setTabs([{ id: 'first', title: 'First' }, { id: 'second', title: 'Second' }], 'first');
-    const rowColors = frame => Array.from(
-      frame.matchAll(/\x1b\[[123];1H(.+?)\x1b\[0m/g),
-      ([, row]) => Array.from(row.matchAll(/\x1b\[48;5;(\d+)m/g), ([, color]) => Number(color)),
-    );
-    const rows = rowColors(capture(() => bar.render()));
-    assert.equal(rows.length, 3);
-    const backgrounds = rows.map(([color]) => color);
-    assert.equal(new Set(backgrounds).size, 3);
-    assert.ok(backgrounds.every(color => color >= 232 && color <= 255));
-    assert.ok(rows[1].includes(25), 'the active tab should be blue');
-    assert.ok(rows[1].includes(250), 'inactive tabs should be light gray');
-
-    bar.startEditing();
-    const editedRows = rowColors(capture(() => bar.render()));
-    assert.deepEqual(editedRows, rows);
-  }, true);
+test('address menu hit targets follow its one-row layout and Escape restores the draft', () => {
+  withBar(40, LONG_URL, ({ bar, draw }) => {
+    bar.insertText('draft');
+    const full = draw(() => bar.setMenu(0)).text;
+    assert.equal(full.trim(), 'Back  Forward  Reload  Home');
+    assert.deepEqual([3, 10, 18, 26, 30].map(col => bar.menuAt(col)),
+      ['back', 'forward', 'reload', 'home', undefined]);
+    process.stdout.columns = 12;
+    assert.equal(draw(() => bar.render()).text, ' ←  →  ↻  ⌂ ');
+    assert.equal(bar.menuAt(11), 'home');
+    bar.menuKey('\x1b[D');
+    assert.equal(bar.menuKey('\r'), 'home');
+    assert.match(draw(() => bar.menuKey('\x1b')).text, /draft/);
+    assert.equal(bar.editing, true);
+  });
 });
 
-test('tabs sit side by side with close buttons at their right edge', () => {
-  withBar(64, LONG_URL, ({ bar, capture }) => {
-    const tabs = ['first', 'second', 'third'].map(id => ({ id, title: id }));
-    const frame = capture(() => bar.setTabs(tabs, 'first'));
-    const [, tabRow] = frame.match(/\x1b\[2;1H(.+?)\x1b\[0m/);
-    const text = tabRow.replace(/\x1b\[[0-9;]*m/g, '');
-    assert.equal(text.length, 64);
-    assert.ok(!/[│|]/.test(text));
-    assert.equal(text.slice(4, 24), ' * first         [x]');
-    assert.equal(text.slice(24, 44), '   second        [x]');
-    assert.equal(text.slice(44, 64), '   third         [x]');
-    for (const [index, { id }] of tabs.entries()) {
-      const start = 5 + index * 20;
-      assert.equal(bar.tabAt(start).id, id);
-      assert.equal(bar.tabAt(start).action, undefined);
-      assert.equal(bar.tabAt(start + 16).action, undefined);
-      for (let col = start + 17; col < start + 20; col++) {
-        assert.deepEqual(bar.tabAt(col), { id, action: 'tab_close' });
+test('dialog paging preserves wide text, fits the row, and resets for the next dialog', () => {
+  withBar(58, LONG_URL, ({ bar, draw }) => {
+    bar.cancelEditing();
+    const message = '最初です。次の画面で設定を確認します。要件を読み終えました。最後です。';
+    const label = '[Enter] [Esc]  ';
+    const first = draw(() => bar.setDialog('confirm', message)).text;
+    const middle = draw(() => bar.scrollDialog('\x1bOC')).text;
+    const last = draw(() => bar.scrollDialog('\x1bOC')).text;
+    const lines = [first, middle, last];
+    const indicators = ['1/3 →', '← 2/3 →', '← 3/3'];
+    const pages = lines.map((line, i) => {
+      assert.equal([...line].reduce((width, ch) => width + charWidth(ch.codePointAt(0)), 0), 58);
+      assert.ok(line.startsWith(label + indicators[i]));
+      return line.slice(label.length + indicators[i].length).trim();
+    });
+    assert.equal(pages.join(''), message);
+    assert.equal(draw(() => bar.scrollDialog('\x1b[C')).text, '');
+    assert.equal(draw(() => bar.scrollDialog('\x1bOD')).text, middle);
+    assert.equal(draw(() => bar.scrollDialog('\x1b[1~')).text, first);
+    assert.equal(draw(() => bar.scrollDialog('\x1bOF')).text, last);
+    process.stdout.columns = 110;
+    assert.equal(draw(() => bar.render()).text.trimEnd(), label + message);
+    process.stdout.columns = 8;
+    const narrow = draw(() => bar.setDialog('alert', 'あいうえお')).text;
+    assert.equal(narrow, '!1/5 あ ');
+    assert.equal(draw(() => bar.scrollDialog('\x1b[F')).text.trimEnd(), '!5/5 お');
+    assert.equal(draw(() => bar.setDialog('alert', 'あいう')).text, '!あいう ');
+    process.stdout.columns = 3;
+    assert.equal(draw(() => bar.render()).text, '!あ');
+    assert.equal(draw(() => bar.scrollDialog('\x1b[F')).text, '!う');
+  });
+});
+
+test('narrow dialogs identify their actions on every page of a Japanese message', () => {
+  const message = '変更した内容を保存します。注意事項を最後まで読んでから応答してください。';
+  for (const cols of [20, 24, 30]) {
+    withBar(cols, LONG_URL, ({ bar, draw }) => {
+      bar.cancelEditing();
+      for (const type of ['alert', 'confirm']) {
+        const label = type === 'alert' ? /^(?:\[Enter\/Esc\]  |\[Esc\] )/ : /^(?:\[Enter\] \[Esc\]  |↵ Esc )/;
+        const first = draw(() => bar.setDialog(type, message)).text;
+        const total = Number(first.match(/1\/(\d+)/)?.[1]);
+        assert.ok(total > 1 && total <= Math.ceil(message.length / 2));
+        let body = '';
+        for (let page = 1; page <= total; page++) {
+          const line = page === 1 ? first : draw(() => bar.scrollDialog('\x1b[C')).text;
+          assert.match(line, label);
+          assert.ok(line.includes(page + '/' + total));
+          assert.equal([...line].reduce((n, ch) => n + charWidth(ch.codePointAt(0)), 0), cols);
+          body += line.replace(label, '').replace(/^[←→\d/ ]+/, '').trimEnd();
+        }
+        assert.equal(body, message);
+      }
+    });
+  }
+});
+
+test('dialog click targets follow the visible key labels at each width', () => {
+  withBar(80, LONG_URL, ({ bar, draw }) => {
+    bar.cancelEditing();
+    for (const cols of [80, 24, 20, 12, 5]) {
+      process.stdout.columns = cols;
+      const line = draw(() => bar.setDialog('confirm', 'x'.repeat(90))).text;
+      const keys = [...line.matchAll(/\[Enter\]|\[Esc\]|↵|Esc/g)];
+      for (let i = 0; i < cols; i++) {
+        const key = keys.find(match => i >= match.index && i < match.index + match[0].length);
+        assert.equal(bar.dialogActionAt(i + 1), key && (/Esc/.test(key[0]) ? 'cancel' : 'accept'));
       }
     }
-  }, true);
+  });
 });
 
-test('narrow tabs reserve space for close buttons after wide titles', () => {
-  withBar(14, LONG_URL, ({ bar, capture }) => {
-    const frame = capture(() => bar.setTabs([{ id: 'wide', title: 'あいうえお' }], 'wide'));
-    const [, tabRow] = frame.match(/\x1b\[2;1H(.+?)\x1b\[0m/);
-    assert.equal(tabRow.replace(/\x1b\[[0-9;]*m/g, ''), '[+]  * あい[x]');
-    assert.deepEqual(bar.tabAt(13), { id: 'wide', action: 'tab_close' });
-  }, true);
+test('dialog page totals include the space taken by double-digit page numbers', () => {
+  withBar(47, LONG_URL, ({ bar, draw }) => {
+    bar.cancelEditing();
+    const first = draw(() => bar.setDialog('confirm', 'あ'.repeat(119) + '終')).text;
+    assert.match(first, /\[Esc\]  1\/11 → +あ/);
+    const last = draw(() => bar.scrollDialog('\x1b[F')).text;
+    assert.match(last, /\[Esc\]  ← 11\/11 +あ+終 *$/);
+    process.stdout.columns = 59;
+    assert.match(draw(() => bar.render()).text, /← 7\/7 +あ+終 *$/);
+  });
 });
 
 test('long URLs scroll with the cursor and edits retain the entire URL', () => {
@@ -219,26 +262,124 @@ test('URLs and status messages also stay on one line outside edit mode', () => {
   });
 });
 
-test('long modal text pages through wide characters and survives a terminal resize', () => {
-  const message = 'はじめ' + '本文'.repeat(42) + 'おわり';
-  withBar(20, LONG_URL, ({ bar, draw }) => {
-    bar.cancelEditing();
-    const row = action => draw(action).text;
-    const first = row(() => bar.setDialog({ type: 'alert', message }));
-    const total = Number(first.match(/1\/(\d+)/)?.[1]);
-    assert.ok(total > 2);
-    assert.match(first, /はじめ/);
-    const second = row(() => bar.scrollDialog('\x1b[C'));
-    assert.match(second, new RegExp('2/' + total));
-    assert.ok(!second.includes('はじめ'));
-    const last = row(() => bar.scrollDialog('\x1bOF'));
-    assert.match(last, new RegExp(total + '/' + total));
-    assert.match(last, /おわり/);
-    assert.equal(row(() => bar.scrollDialog('\x1bOH')), first);
-    process.stdout.columns = 240;
-    assert.ok(row(() => bar.render()).includes(message));
-    const leave = row(() => bar.setDialog({ type: 'beforeunload', message: 'Leave this page?' }));
-    assert.match(leave, /Cancel  Leave this page\?/);
-    bar.setDialog(null);
+test('navigating replaces a passing message but keeps a lasting status', () => {
+  withBar(40, 'https://a.example/', ({ bar, draw }) => {
+    draw(() => bar.cancelEditing());
+    bar.flash('Bookmark not found', 2000);
+    bar.setUrl('https://b.example/');
+    assert.equal(draw(() => bar.render()).text.trim(), 'https://b.example/');
+    bar.setStatus('Downloading: file.zip');
+    bar.setUrl('https://c.example/');
+    assert.equal(draw(() => bar.render()).text.trim(), 'Downloading: file.zip');
+    bar.clearStatus();
   });
+});
+
+test('emoji take two columns like the terminal draws them; variation selectors none', () => {
+  const width = (s) => [...s].reduce((w, ch) => w + charWidth(ch.codePointAt(0)), 0);
+  assert.equal(width('🎉✅🚀'), 6);
+  assert.equal(width('a日本'), 5);
+  assert.equal(width('☺️'), 1);
+  // The cursor follows the drawn text, and the line never exceeds the width
+  withBar(20, '', ({ bar, draw }) => {
+    const frame = draw(() => bar.handleInput('🎉✅ ab'));
+    assert.equal(frame.col, 4 + 7);
+    assert.equal(width(frame.text), 20);
+    const long = draw(() => bar.handleInput('🚀'.repeat(20)));
+    assert.equal(width(long.text), 20);
+  });
+});
+
+test('terminal diagnostics and URL display preserve text and remove control characters', async () => {
+  const { diagnostic } = await import('../lib/terminal-text.js');
+  const original = console.error;
+  let line;
+  try {
+    console.error = (...parts) => { line = parts.join(' '); };
+    diagnostic('casty: hint click failed:', '失敗\x1b\u009b\u202e\nend');
+    assert.equal(line, 'casty: hint click failed: 失敗    end');
+  } finally { console.error = original; }
+});
+
+test('clicking the prompt text in a narrow terminal never activates a hidden button', () => {
+  withBar(8, LONG_URL, ({ bar, draw }) => {
+    draw(() => bar.setDialog('prompt', '', 'Guest'));
+    for (let col = 1; col <= 8; col++) assert.equal(bar.dialogActionAt(col), undefined);
+  });
+});
+
+test('editing and truncation keep joined emoji, flags and skin tones intact', () => {
+  const family = '👨‍👩‍👧‍👦';
+  for (const emoji of [family, '🇯🇵', '👍🏽']) {
+    assert.equal(textWidth(emoji), 2);
+    assert.equal(padEndByWidth('a' + emoji, 2), 'a ');
+  }
+  withBar(25, 'example.com', ({ bar }) => {
+    bar.insertText('前' + family + '後');
+    bar.handleClick(7);
+    bar.handleInput('\x7f');
+    assert.equal(bar.text, family + '後');
+    bar.handleInput('\x1b[C');
+    bar.handleInput('\x7f');
+    assert.equal(bar.text, '後');
+  });
+});
+
+test('status expiry and the loading spinner repaint a static page', async () => {
+  const write = process.stdout.write;
+  const bar = new UrlBar();
+  const lines = [];
+  process.stdout.write = function (line, ...args) {
+    if (typeof line === 'string' && line.startsWith('\x1b[1;1H')) { lines.push(line); return true; }
+    return write.call(this, line, ...args);
+  };
+  try {
+    bar.setUrl('about:blank');
+    bar.flash('Copied', 20);
+    assert.match(lines.at(-1), /Copied/);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.match(lines.at(-1), /about:blank/);
+    bar.loading = true;
+    const spinner = lines.at(-1);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.notEqual(lines.at(-1), spinner);
+    bar.loading = false;
+    assert.equal(bar._spinTimer, null);
+  } finally { bar.setHidden(true); process.stdout.write = write; }
+});
+
+test('handleInput strips C1 and bidi control characters', () => {
+  withBar(30, 'example.com', ({ bar }) => {
+    bar.handleInput('a\u009b31m\u202eb');
+    assert.equal(bar.text, 'a 31m b');
+  });
+});
+
+test('the fork toolbar keeps navigation, the bookmark star and the menu on row three', () => {
+  withBar(80, LONG_URL, ({ bar, draw }) => {
+    bar.cancelEditing();
+    bar.row = 3;
+    bar.bookmarked = true;
+    const toolbar = draw(() => bar.render()).text;
+    assert.ok(toolbar.startsWith('[←] [→] [↻] [⌂] '));
+    assert.ok(toolbar.endsWith('[★] [⋮]'));
+    assert.equal(bar.navigationAt(10), 'reload');
+    assert.equal(bar.toolbarActionAt(75), 'bookmark_page');
+    assert.equal(bar.toolbarActionAt(79), 'menu');
+    const loading = draw(() => { bar.loading = true; }).text;
+    assert.ok(loading.startsWith('[←] [→] [×] [⌂] '));
+    assert.equal(bar.navigationAt(10), 'stop');
+    bar.loading = false;
+  });
+});
+
+test('the find editor returns the entered text without resolving it as an address', async () => {
+  let result;
+  withBar(80, LONG_URL, ({ bar }) => {
+    bar.cancelEditing();
+    result = bar.startEditing('Find');
+    bar.insertText('search words');
+    bar.handleInput('\r');
+  });
+  assert.equal(await result, 'search words');
 });

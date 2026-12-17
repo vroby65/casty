@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, chmodSync, existsSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { claimDirectory, launchChrome } from '../lib/chrome.js';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -65,4 +67,42 @@ test('unzip failure is detectable by exit code', () => {
     threw = true;
   }
   assert.ok(threw, 'unzip with nonexistent file should fail');
+});
+
+const shell = process.env.CASTY_TEST_HEADLESS_SHELL;
+test('a repeated claim in the same process preserves its live owner', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'casty-claim-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const claim = () => claimDirectory(dir, process.pid, () => new Error('busy'));
+  const release = await claim();
+  await assert.rejects(claim, /busy/);
+  assert.ok(existsSync(release.path));
+  release();
+  (await claim())();
+});
+
+test('a competing launch leaves the live profile alone and Chrome exit releases it', { skip: !shell }, async t => {
+  const profile = mkdtempSync(join(tmpdir(), 'casty-claim-'));
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
+  const launch = () => launchChrome({ userDataDir: profile, headlessShellPath: shell });
+  const locks = join(profile, '.casty-running');
+  mkdirSync(locks);
+  mkdirSync(join(locks, '2147483647-stale'));
+  const first = await launch();
+  try {
+    const cache = join(profile, 'Default', 'Cache');
+    mkdirSync(cache, { recursive: true });
+    const sentinel = join(cache, 'casty-test');
+    writeFileSync(sentinel, '');
+    await assert.rejects(async () => launch(), /profile is already in use/);
+    assert.ok(existsSync(sentinel));
+  } finally {
+    const exited = once(first.proc, 'exit');
+    first.proc.kill();
+    await exited;
+  }
+  const next = await launch();
+  const exited = once(next.proc, 'exit');
+  next.proc.kill();
+  await exited;
 });

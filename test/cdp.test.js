@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
+import { setupPage } from '../lib/browser.js';
 import { CDPClient } from '../lib/cdp.js';
 
 async function connection(t) {
@@ -83,4 +84,34 @@ test('navigation abandons old screenshots and restores metrics before queued inp
   assert.equal(commands[3].method, 'Input.dispatchMouseEvent');
   socket.send(JSON.stringify({ id: commands[3].id, result: {} }));
   await pointer;
+});
+
+test('closing a parent CDP client rejects pending child session commands immediately', async t => {
+  const { client, socket } = await connection(t);
+  const child = client.session('session-1');
+  const received = once(socket, 'message');
+  const pending = child.send('Page.enable', {}, 5000);
+  await received;
+  client.close();
+  await assert.rejects(pending, /Connection closed/);
+});
+
+test('a failing page connection callback releases the newly opened socket', { timeout: 3000 }, async t => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  t.after(() => {
+    for (const socket of server.clients) socket.terminate();
+    server.close();
+  });
+  await once(server, 'listening');
+  for (const onConnect of [
+    () => { throw new Error('setup failed'); },
+    async () => { throw new Error('setup failed'); },
+  ]) {
+    const connected = once(server, 'connection');
+    await assert.rejects(setupPage({ port: server.address().port, version: 'Chrome/123' }, {
+      width: 800, height: 600, targetId: 'page', onConnect,
+    }), /setup failed/);
+    const [socket] = await connected;
+    if (socket.readyState !== socket.CLOSED) await once(socket, 'close');
+  }
 });

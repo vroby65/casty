@@ -2,7 +2,7 @@
 // The browser uses a disposable profile and an HTTP server bound to loopback.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -10,12 +10,29 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launchChrome } from '../lib/chrome.js';
 import { setupPage, startScreencast, stopScreencast } from '../lib/browser.js';
+import { CDPClient } from '../lib/cdp.js';
+import { trackDownloads } from '../lib/downloads.js';
 import { dispatchClick } from '../lib/click.js';
 import { HintMode } from '../lib/hints.js';
+import { printableKey, dispatchKey } from '../lib/input.js';
+import { observeHorizontalWheel } from '../lib/swipe.js';
+import { pageIcon } from '../lib/tabbar.js';
 
 const headlessShellPath = process.env.CASTY_TEST_HEADLESS_SHELL;
 test('headless browser regressions', { skip: !headlessShellPath, timeout: 60000 }, async t => {
+  let finishSlowDownload;
   const server = createServer((req, res) => {
+    if (req.url === '/stalled-icon') return;
+    if (req.url === '/slow-download') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="slow.bin"', 'Content-Length': 200003 });
+      res.write(Buffer.alloc(200000));
+      finishSlowDownload = () => res.end('end');
+      return;
+    }
+    if (req.url.startsWith('/download/')) {
+      res.writeHead(200, { 'Content-Disposition': 'attachment; filename="' + req.url.slice(10) + '"' });
+      return res.end('download');
+    }
     res.setHeader('Content-Type', 'text/html');
     res.end('<!doctype html><style>body{margin:0}</style><button id="target" style="position:absolute;left:190px;top:140px;width:20px;height:20px">X</button><a id="next" href="/next" style="position:absolute;left:60px;top:200px;width:100px;height:20px">Next page</a><script>window.clicks=[];document.addEventListener("click",e=>clicks.push({x:e.clientX,y:e.clientY,id:e.target.id,trusted:e.isTrusted}));</script>');
   });
@@ -58,6 +75,121 @@ test('headless browser regressions', { skip: !headlessShellPath, timeout: 60000 
     } finally { clearTimeout(timer); }
   };
   await navigate();
+
+  await t.test('each page connection receives only its own download events', async () => {
+    const other = await setupPage(browser, { width: 800, height: 600 });
+    const clients = [client, other.client];
+    const downloads = new Map(clients.map(page => [page, []]));
+    const completed = new Map(clients.map(page => [page, []]));
+    const subscriptions = [];
+    try {
+      for (const page of clients) {
+        await page.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: profile, eventsEnabled: true });
+        const begin = event => downloads.get(page).push([event.suggestedFilename, event.guid]);
+        const progress = event => { if (event.state === 'completed') completed.get(page).push(event.guid); };
+        page.on('Browser.downloadWillBegin', begin);
+        page.on('Browser.downloadProgress', progress);
+        subscriptions.push(() => { page.off('Browser.downloadWillBegin', begin); page.off('Browser.downloadProgress', progress); });
+      }
+      for (const [i, page] of clients.entries()) {
+        const done = new Promise(resolve => {
+          const check = event => { if (event.state === 'completed') { page.off('Browser.downloadProgress', check); resolve(); } };
+          page.on('Browser.downloadProgress', check);
+          subscriptions.push(() => page.off('Browser.downloadProgress', check));
+        });
+        await page.send('Page.navigate', { url: url + '/download/' + i + '.txt' });
+        await within(done, 3000);
+      }
+      for (const [i, page] of clients.entries()) {
+        const events = downloads.get(page);
+        assert.deepEqual(events.map(([name]) => name), [i + '.txt']);
+        assert.deepEqual(completed.get(page), [events[0][1]]);
+      }
+    } finally {
+      for (const unsubscribe of subscriptions) unsubscribe();
+      await other.client.send('Target.closeTarget', { targetId: other.targetId }).catch(() => {});
+      other.client.close();
+    }
+  });
+
+  await t.test('the browser connection names a download that finishes after its tab closed', async () => {
+    const dir = join(profile, 'downloads');
+    await mkdir(dir);
+    await writeFile(join(dir, 'slow.bin'), 'existing');
+    const control = new CDPClient();
+    await control.connect(browser.wsUrl);
+    const page = await setupPage(browser, { width: 800, height: 600 });
+    try {
+      const saved = [];
+      await control.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] });
+      const tracking = await trackDownloads(control, { dir, saved: result => saved.push(result) });
+      await page.client.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dir, eventsEnabled: true });
+      const begun = once(control, 'Browser.downloadWillBegin');
+      void page.client.send('Page.navigate', { url: url + '/slow-download' }).catch(() => {});
+      await within(begun, 3000);
+      const closed = new Promise(resolve => control.on('Target.targetDestroyed', e => {
+        if (e.targetId === page.targetId) resolve();
+      }));
+      await control.send('Target.closeTarget', { targetId: page.targetId });
+      await within(closed, 3000);
+      const done = new Promise(resolve => control.on('Browser.downloadProgress', e => { if (e.state === 'completed') resolve(); }));
+      await within((async () => { while (!finishSlowDownload) await delay(20); })(), 3000);
+      finishSlowDownload();
+      await within(done, 3000);
+      await within((async () => { while (!(await readdir(dir)).includes('slow (1).bin')) await delay(20); })(), 3000);
+      assert.deepEqual((await readdir(dir)).sort(), ['slow (1).bin', 'slow.bin']);
+      await tracking.settle();
+      assert.deepEqual(saved.map(({ name }) => name), ['slow (1).bin']);
+      assert.equal(await readFile(join(dir, 'slow.bin'), 'utf8'), 'existing');
+
+      // Closing the other tab must not disable downloads in the surviving one.
+      const next = new Promise(resolve => control.on('Browser.downloadProgress', e => {
+        if (e.state === 'completed' || e.state === 'canceled') resolve(e.state);
+      }));
+      await client.send('Page.navigate', { url: url + '/download/next.txt' });
+      assert.equal(await within(next, 3000), 'completed');
+      await tracking.settle();
+      assert.equal(await readFile(join(dir, 'next.txt'), 'utf8'), 'download');
+    } finally {
+      page.client.close();
+      control.close();
+    }
+  });
+
+  await t.test('an unresponsive favicon falls back before the CDP request timeout', async () => {
+    try {
+      const icon = await evaluate("const icon = document.createElement('link'); icon.rel = 'icon'; icon.href = '/stalled-icon'; document.head.append(icon); icon.href");
+      const value = await within(evaluate('(' + pageIcon + ')(' + JSON.stringify(icon) + ')'), 5900);
+      assert.equal(value, '');
+    } finally { await navigate(); }
+  });
+
+  await t.test('horizontal wheels respect nested scroll areas, CSS boundaries and canceled events', async () => {
+    await evaluate(`document.body.innerHTML = '<div id="scroller" style="width:120px;height:80px;overflow:auto"><div style="width:800px;height:60px"></div></div>'`);
+    const wheel = async direction => {
+      const boundary = observeHorizontalWheel(client, 40, 30, direction);
+      await client.send('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: 40, y: 30, deltaX: direction * 40, deltaY: 0,
+      });
+      return boundary;
+    };
+    assert.equal(await wheel(-1), true);
+    assert.equal(await wheel(1), false);
+    await delay(100);
+    assert.ok(await evaluate('scroller.scrollLeft > 0'));
+    await evaluate('scroller.scrollLeft = scroller.scrollWidth');
+    assert.equal(await wheel(1), true);
+    await evaluate('scroller.style.overscrollBehaviorX = "contain"');
+    assert.equal(await wheel(1), false);
+    await evaluate('scroller.style.overscrollBehaviorX = "auto"; scroller.style.direction = "rtl"; scroller.scrollLeft = 0');
+    assert.equal(await wheel(1), true);
+    assert.equal(await wheel(-1), false);
+    await evaluate('scroller.addEventListener("wheel", e => e.preventDefault(), { passive: false }); scroller.scrollLeft = 0');
+    assert.equal(await wheel(1), false);
+    await evaluate(`document.body.innerHTML = '<iframe src="about:blank"></iframe>'`);
+    assert.equal(await wheel(1), false);
+    await navigate();
+  });
 
   await t.test('captures retain DPR resolution and clicks hit after zoom changes', async () => {
     for (const zoom of [1.25, 2, 0.75]) {
@@ -159,6 +291,35 @@ test('headless browser regressions', { skip: !headlessShellPath, timeout: 60000 
     assert.equal(clicks.length, 1);
     assert.equal(clicks[0].id, 'wrapped');
     assert.equal(await evaluate("document.querySelectorAll('[data-casty-hint-id]').length"), 0);
+  });
+
+  await t.test('hints label every visible link when there are more than 49', async () => {
+    await navigate();
+    await evaluate(`document.body.innerHTML=Array.from({length:60},(_,i)=>'<a id="L'+i+'" href="#" style="display:inline-block;width:90px;margin:2px">'+i+'</a>').join('')
+      + '<a id="below" href="#" style="position:absolute;top:5000px">below</a>'; clicks=[];`);
+    const hints = new HintMode();
+    await hints.start(client);
+    assert.equal(hints._hints.length, 60);
+    const labels = hints._hints.map(h => h.label);
+    // Prefix-free, and mostly two letters (47 of 60)
+    assert.ok(labels.every(a => labels.every(b => a === b || !b.startsWith(a))));
+    assert.equal(labels.filter(l => l.length === 2).length, 47);
+    for (const c of hints._hints.at(-1).label) await hints.handleInput(c);
+    const clicks = await evaluate('clicks');
+    assert.equal(clicks.length, 1);
+    assert.equal(clicks[0].id, 'L59');
+  });
+
+  await t.test('printable ASCII is typed as key presses: exact text, keydown events, "." is not Delete', async () => {
+    await navigate();
+    await evaluate(`document.body.innerHTML='<input id="field" value="ab">';
+      window.keys=[]; field.addEventListener('keydown', e => keys.push(e.key));
+      field.focus(); field.setSelectionRange(1, 1);`);
+    let ascii = '';
+    for (let c = 0x21; c <= 0x7e; c++) ascii += String.fromCharCode(c);
+    for (const ch of ascii) await dispatchKey(client, printableKey(ch));
+    assert.equal(await evaluate('field.value'), 'a' + ascii + 'b');
+    assert.equal((await evaluate('keys')).join(''), ascii);
   });
 
   await t.test('fast local navigation delivers a new frame without waiting for an abandoned capture', async () => {

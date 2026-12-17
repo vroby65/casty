@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { startScreencast } from '../lib/browser.js';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startScreencast, stopScreencast } from '../lib/browser.js';
+import { saveDownload, trackDownloads } from '../lib/downloads.js';
 
 function delayedClient() {
   const client = new EventEmitter();
@@ -29,6 +33,20 @@ test('a forced refresh during capture is coalesced and delivered afterward', asy
     await nextTurn();
     assert.deepEqual(frames, ['old page', 'new page']);
   } finally { capture.cleanup(); }
+});
+
+test('moving a pane during motion requests a frame even on a static page', async () => {
+  const { client, captures } = delayedClient(), frames = [];
+  const stream = await startScreencast(client, { width: 800, height: 600, motion: true, onFrame: data => frames.push(data) });
+  try {
+    stream.redraw();
+    await nextTurn();
+    assert.equal(stream.motion, false);
+    assert.equal(captures.length, 1);
+    captures[0]({ data: 'current page' });
+    await nextTurn();
+    assert.deepEqual(frames, ['current page']);
+  } finally { stream.cleanup(); }
 });
 
 test('stopping capture discards in-flight frames and queued refreshes', async () => {
@@ -84,4 +102,213 @@ test('unchanged screencast frames do not start redundant screenshots', async () 
     await delay(100);
     assert.equal(screenshots, initial + 2);
   } finally { capture.cleanup(); }
+});
+
+test('a failed screenshot does not suppress the next identical change notification', async () => {
+  const client = new EventEmitter(), frames = [];
+  let screenshots = 0;
+  client.send = async method => {
+    if (method !== 'Page.captureScreenshot') return {};
+    if (++screenshots === 2) throw new Error('Capture interrupted');
+    if (screenshots === 3) return { data: '' };
+    return { data: String(screenshots) };
+  };
+  const stream = await startScreencast(client, { width: 800, height: 600, onFrame: f => frames.push(f) });
+  try {
+    for (const sessionId of [1, 2, 3]) {
+      await delay(80);
+      client.emit('Page.screencastFrame', { data: 'changed', sessionId });
+    }
+    await nextTurn();
+    assert.deepEqual(frames, ['1', '4']);
+  } finally { stream.cleanup(); }
+});
+
+test('motion mode shows stream frames only and drops captures from before it', async () => {
+  const client = new EventEmitter();
+  const captures = [], casts = [], log = [];
+  client.send = async (method, params) => {
+    if (method === 'Page.startScreencast') casts.push(params);
+    if (method === 'Page.screencastFrameAck') log.push(`ack ${params.sessionId}`);
+    if (method !== 'Page.captureScreenshot') return {};
+    return new Promise(resolve => captures.push(resolve));
+  };
+  const capture = await startScreencast(client, { width: 800, height: 600, onFrame: f => log.push(f) });
+  try {
+    // The first detection frame after motion can match the last one before it.
+    client.emit('Page.screencastFrame', { data: 'detect', sessionId: 5 });
+    // The startup capture is in flight when scrolling starts
+    capture.noteMotion();
+    // A detection frame arriving during the switch is never shown
+    client.emit('Page.screencastFrame', { data: 'old jpeg', sessionId: 6 });
+    await delay(5);
+    assert.equal(casts.at(-1).format, 'png');
+    assert.ok(casts.at(-1).maxWidth > 800 * 4, 'motion frames keep native resolution');
+    captures[0]({ data: 'stale capture' });
+    await nextTurn();
+    client.emit('Page.screencastFrame', { data: 'cast 1', sessionId: 7 });
+    await nextTurn();
+    assert.deepEqual(log, ['ack 5', 'ack 6', 'cast 1', 'ack 7'], 'old stream dropped, shown before ack, stale capture dropped');
+    void capture.forceCapture();
+    await nextTurn();
+    assert.equal(captures.length, 1, 'no captures during motion');
+
+    // Motion ends: once the detection stream runs, one exact capture is shown
+    await delay(2100);
+    assert.equal(casts.at(-1).format, 'jpeg');
+    assert.equal(captures.length, 2);
+    captures[1]({ data: 'exact frame' });
+    await nextTurn();
+    assert.equal(log.at(-1), 'exact frame');
+    // The first detection frame may show a later state: it is not skipped
+    client.emit('Page.screencastFrame', { data: 'detect', sessionId: 8 });
+    await delay(80);
+    assert.equal(captures.length, 3);
+  } finally { capture.cleanup(); }
+});
+
+test('a motion stream start rejected during a navigation commit is retried', async () => {
+  const client = new EventEmitter();
+  const starts = [];
+  let reject = 2;
+  client.send = async (method, params) => {
+    if (method === 'Page.startScreencast') {
+      starts.push(params);
+      if (params.maxWidth === 4096 && reject-- > 0) throw new Error('Not attached to an active page');
+    }
+    return {};
+  };
+  const frames = [];
+  const capture = await startScreencast(client, { width: 800, height: 600, onFrame: f => frames.push(f) });
+  try {
+    await capture.noteMotion();
+    assert.equal(starts.filter(p => p.maxWidth === 4096).length, 3);
+    client.emit('Page.screencastFrame', { data: 'new page', sessionId: 1 });
+    assert.deepEqual(frames, ['new page']);
+  } finally { capture.cleanup(); }
+});
+
+test('stopping a stream drains its in-flight switch before starting a replacement', async () => {
+  const client = new EventEmitter(), calls = [];
+  let resume;
+  client.send = async method => {
+    calls.push(method);
+    if (method === 'Page.startScreencast' && calls.filter(m => m === method).length === 2)
+      await new Promise(resolve => { resume = resolve; });
+    return { data: 'frame' };
+  };
+  const view = { width: 800, height: 600, onFrame() {} };
+  const old = await startScreencast(client, view);
+  old.noteMotion();
+  await nextTurn();
+  const replacement = stopScreencast(client, old.cleanup).then(() => startScreencast(client, { ...view, motion: true }));
+  await nextTurn();
+  assert.equal(calls.filter(m => m === 'Page.startScreencast').length, 2);
+  resume();
+  const stream = await replacement;
+  assert.equal(calls.at(-1), 'Page.startScreencast');
+  await stopScreencast(client, stream.cleanup);
+});
+
+test('an exhausted stream switch retries while still in the same mode', async () => {
+  const client = new EventEmitter();
+  let attempts = 0;
+  client.send = async (method, params) => {
+    if (method === 'Page.startScreencast' && params.maxWidth === 4096 && ++attempts <= 21) throw Error('busy');
+    return { data: 'frame' };
+  };
+  const stream = await startScreencast(client, { width: 800, height: 600, onFrame() {} });
+  try {
+    await stream.noteMotion();
+    assert.equal(attempts, 21);
+    await delay(650);
+    assert.equal(attempts, 22);
+  } finally { await stopScreencast(client, stream.cleanup); }
+});
+
+test('a finished download takes its suggested name without replacing an existing file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'casty-download-'));
+  try {
+    await writeFile(join(dir, 'report.pdf'), 'old');
+    await writeFile(join(dir, 'guid-1'), 'new');
+    await writeFile(join(dir, 'guid-2'), 'odd');
+    assert.equal(await saveDownload('guid-1', 'report.pdf', dir), 'report (1).pdf');
+    assert.equal(await saveDownload('guid-2', '../.hidden\x01', dir), 'hidden_');
+    assert.deepEqual((await readdir(dir)).sort(), ['hidden_', 'report (1).pdf', 'report.pdf']);
+    assert.equal(await readFile(join(dir, 'report.pdf'), 'utf8'), 'old');
+    assert.equal(await readFile(join(dir, 'report (1).pdf'), 'utf8'), 'new');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a numbered download still fits the filename limit', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'casty-download-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const name = 'a'.repeat(251) + '.pdf';
+  await writeFile(join(dir, name), 'old');
+  await writeFile(join(dir, 'guid'), 'new');
+  const result = await saveDownload('guid', name, dir);
+  assert.equal(result, 'a'.repeat(247) + ' (1).pdf');
+  assert.equal(await readFile(join(dir, name), 'utf8'), 'old');
+  assert.equal(await readFile(join(dir, result), 'utf8'), 'new');
+  await writeFile(join(dir, 'guid2'), 'more');
+  const unicode = await saveDownload('guid2', '資料'.repeat(150) + '.txt', dir);
+  assert.equal(unicode, '資料'.repeat(41) + '資.txt');
+});
+
+test('each tab close restores the download policy even after an earlier restore failed', async () => {
+  const control = new EventEmitter();
+  const calls = [], errors = [];
+  const failure = new Error('interrupted');
+  control.send = async (method, params) => {
+    calls.push({ method, params });
+    if (calls.length === 2) throw failure;
+  };
+  await trackDownloads(control, { dir: '/downloads', reportError: err => errors.push(err) });
+  control.emit('Target.targetDestroyed', { targetId: 'first' });
+  await nextTurn();
+  assert.deepEqual(errors, [failure]);
+  control.emit('Target.targetDestroyed', { targetId: 'second' });
+  await nextTurn();
+  assert.deepEqual(calls, Array(3).fill({
+    method: 'Browser.setDownloadBehavior',
+    params: { behavior: 'allowAndName', downloadPath: '/downloads', eventsEnabled: true },
+  }));
+  assert.deepEqual(errors, [failure]);
+});
+
+test('PNG playback tracking is opt-in and never displays a low-resolution preview', async () => {
+  for (const playback of [false, true]) {
+    const { client } = delayedClient();
+    const frames = [];
+    const stream = await startScreencast(client, { width: 800, height: 600, playback, onFrame: f => frames.push(f) });
+    try {
+      for (let i = 0; i < 8; i++) client.emit('Page.screencastFrame', { data: 'preview' + i, sessionId: 1 });
+      await nextTurn();
+      assert.equal(stream.motion, playback);
+      assert.deepEqual(frames, []);
+      client.emit('Page.screencastFrame', { data: 'next', sessionId: 1 });
+      assert.deepEqual(frames, playback ? ['next'] : []);
+    } finally { stream.cleanup(); }
+  }
+});
+
+test('sustained JPEG changes enter direct streaming and a paused video returns to capture', async () => {
+  const { client, captures } = delayedClient();
+  const frames = [];
+  const stream = await startScreencast(client, { width: 800, height: 600, format: 'jpeg', onFrame: f => frames.push(f) });
+  const emit = data => client.emit('Page.screencastFrame', { data, sessionId: 1 });
+  try {
+    for (let i = 0; i < 10; i++) emit('static');
+    assert.equal(stream.motion, false);
+    for (let i = 0; i < 8; i++) emit('preview' + i);
+    await nextTurn();
+    assert.equal(stream.motion, true);
+    captures[0]({ data: 'stale' });
+    await nextTurn();
+    emit('full');
+    assert.deepEqual(frames, ['full']);
+    await delay(2100);
+    assert.equal(stream.motion, false);
+    assert.equal(captures.length, 2);
+  } finally { stream.cleanup(); }
 });

@@ -7,18 +7,17 @@ process.stdout.on('error', (err) => {
 });
 process.stderr.on('error', () => {});
 
-import { execFileSync } from 'node:child_process';
+import { diagnostic } from '../lib/terminal-text.js';
 import { readFileSync } from 'node:fs';
-import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { parseArgs } from '../lib/cli.js';
 import { findChrome } from '../lib/chrome.js';
-import { TOOLBAR_ROWS, toURL } from '../lib/urlbar.js';
+import { padEndByWidth, TOOLBAR_ROWS, toURL } from '../lib/urlbar.js';
 
 let options;
 try { options = parseArgs(process.argv.slice(2)); }
-catch (err) { console.error(`casty: ${err.message}`); process.exit(1); }
+catch (err) { diagnostic(`casty: ${err.message}`); process.exit(1); }
 
 // --version / -v
 if (options.version) {
@@ -37,6 +36,8 @@ Options:
   --help, -h       Show this help
   --version, -v    Show version
   --headless-shell PATH  Use an external headless shell (overrides config)
+  --mac-option     Treat Option as Alt over SSH from a Mac
+  --no-mac-option  Type Option characters directly on a Mac
 
 Key bindings:
   Alt+L            Address bar
@@ -51,13 +52,15 @@ Key bindings:
   Alt+E            Browser menu
   Ctrl+D           Bookmark the current page
   Ctrl+F           Find text in the page
-  Ctrl+T / Ctrl+W  Open / close tab
-  Alt+Up/Down      Previous / next tab
-  Ctrl+Q           Quit
+  Ctrl+T / Ctrl+W  New tab / Close tab
+  Alt+Up / Down    Previous / Next tab
+  Ctrl+Q           Close this window and its tabs
 
 Address bar:
   Type a URL or search query, then Enter
-  /b [query]       Search bookmarks
+  /b               Open casty://bookmarks
+  /b query         Open the first matching bookmark
+  casty://settings  Open settings and clear the browser cache
 
 Config: ~/.casty/config.json
 Keys:   ~/.casty/keys.json
@@ -67,40 +70,53 @@ https://github.com/vroby65/casty`);
 }
 
 const config = loadConfig();
-const headlessShellPath = options.headlessShellPath ?? config.headlessShellPath;
+let headlessShellPath = options.headlessShellPath ?? config.headlessShellPath;
 try {
-  if (headlessShellPath !== '') findChrome(headlessShellPath);
-} catch (err) { console.error(`casty: ${err.message}`); process.exit(1); }
+  if (headlessShellPath !== '') headlessShellPath = findChrome(headlessShellPath).bin;
+} catch (err) { diagnostic(`casty: ${err.message}`); process.exit(1); }
 
-// Explicit external shells do not need the managed installer or updater.
-if (!headlessShellPath && !process.env.CASTY_ENSURE_CHROME) {
-  const __bin = dirname(fileURLToPath(import.meta.url));
-  try {
-    execFileSync('bash', [join(__bin, 'casty')], {
-      stdio: ['ignore', 'inherit', 'inherit'],
-      env: { ...process.env, CASTY_ENSURE_CHROME: '1' },
-    });
-  } catch (err) {
-    console.error(`casty: headless shell installation failed: ${err.message}`);
-    process.exit(err.status || 1);
-  }
-}
-
-import { startBrowser, setupPage, startScreencast, stopScreencast } from '../lib/browser.js';
-import { CDPClient } from '../lib/cdp.js';
-import { sendFrame, resetFrameCache, clearScreen, hideCursor, showCursor, cleanup as cleanupTmp, transport, selectCaptureFormat, setDisplaySize, disableDedup } from '../lib/kitty.js';
-import { enableMouse, disableMouse, mouseMode, mouseFormat, startInputHandling } from '../lib/input.js';
+import { setupPage, startScreencast, stopScreencast } from '../lib/browser.js';
+import { sendFrame, clearPageFrame, resetFrameCache, clearScreen, clearForResize, hideCursor, showCursor, cleanup as cleanupTmp, transport, selectCaptureFormat, fileProbeQuery, checkFileProbeReply, finishTransportProbe, setDisplaySize, refreshFrameOrigin, disableDedup, wrapKitty, finishFrames, holdFrames, setFrameAcks } from '../lib/kitty.js';
+import { enableMouse, disableMouse, deferResizeDuringPaste, downloadSaved, mouseMode, mouseFormat, startInputHandling, setImageShift } from '../lib/input.js';
+import { createInternalPages } from '../lib/internal-pages.js';
+import { connectWindow, WindowPage } from '../lib/window-session.js';
+import { TabBar, nextTabMetadata, pageIcon, windowTitle } from '../lib/tabbar.js';
 import { loadKeyBindings } from '../lib/keys.js';
 import { loadConfig } from '../lib/config.js';
-import { startMedia } from '../lib/media.js';
 import { mouseTraceFile, traceMouse } from '../lib/trace.js';
-import { coalesceResize } from '../lib/resize.js';
+
+// Disconnect this window and restore its terminal even on an early exit.
+let windowPeer, restoreDisplay;
+let terminalTitle = null;
+process.on('exit', () => {
+  windowPeer?.socket.destroy();
+  try { restoreDisplay?.(); } catch {}
+  // Reset to the terminal default, then pop the original title if the terminal saved it.
+  try { if (terminalTitle !== null) process.stdout.write('\x1b]2;\x1b\\\x1b[23;2t'); } catch {}
+  try { disableMouse(); showCursor(); } catch {}
+  try { process.stdin.setRawMode(false); } catch {}
+  cleanupTmp();
+});
+// A pending frame reply is collected first, or it would reach the shell
+process.on('uncaughtException', (err) => {
+  try { restoreDisplay?.(); } catch {}
+  diagnostic('casty: fatal:', err?.stack || err);
+  finishFrames().finally(() => process.exit(1));
+});
+process.on('unhandledRejection', (err) => {
+  try { restoreDisplay?.(); } catch {}
+  diagnostic('casty: unhandled rejection:', err?.stack || err);
+  finishFrames().finally(() => process.exit(1));
+});
+// Signals before main() installs the graceful shutdown still clean up via 'exit'
+let onSignal = () => process.exit(1);
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => onSignal());
 
 const bindings = loadKeyBindings();
-const url = toURL(options.url || config.homeUrl) || config.homeUrl;
 
 const TERM_QUERY_TIMEOUT = 1000;
 const TERM_PIXEL_FALLBACK_DELAY = 100;
+const TERM_SENTINEL_GRACE = 50; // Wait after DA1 when no cell size has arrived
 
 // Delayed capture timings after page navigation (ms)
 const DELAYED_CAPTURE_MS = [0, 300, 1000];
@@ -114,6 +130,14 @@ function calcZoom(cellWidth) {
   return cellWidth / REF_CELL_WIDTH;
 }
 
+// Mac Option arrives as characters (¬ for Option+L) that casty maps to Alt
+// only for a Mac keyboard: locally the platform, over SSH --mac-option
+const macOption = options.macOption ?? (process.platform === 'darwin');
+
+
+let sideMargin = 0; // iTerm2 side margin in device px, see queryTermSize
+const DA1 = /\x1b\[\?[\d;]*c/;
+
 // Query exact cell size via CSI 16t, with CSI 14t as a fallback.
 // keepAlive: true when called during operation (SIGWINCH) — don't touch stdin state
 function queryTermSize({ keepAlive = false } = {}) {
@@ -124,7 +148,22 @@ function queryTermSize({ keepAlive = false } = {}) {
   const wasRaw = process.stdin.isRaw;
   let fallbackTimer;
   let windowSize = null;
+  let cellSize = null;
+  let reportedCell = null; // OSC 1337 ReportCellSize: points and backing scale
   function finish(size) {
+    // CSI 14t (points) covers the side margins too: half the rest is one margin
+    const points = size?.points;
+    if (points) {
+      const cols = process.stdout.columns || 0;
+      const shift = windowSize ? (windowSize.width - cols * points.width) / 2 : -1;
+      // The margin is a fixed preference: a pty narrower than the window (not
+      // snapped to cells, a relay) leaves more room, so keep the last real one
+      if (shift >= 0 && shift <= 2 * points.width) sideMargin = Math.round(shift * points.scale);
+      size.imageShiftX = sideMargin;
+    }
+    holdFrames(false);
+    // Frames wait for DA1 replies only if this terminal delivers them
+    if (!keepAlive && useSentinel) setFrameAcks(sawDa1);
     clearTimeout(timeout);
     clearTimeout(fallbackTimer);
     process.stdin.removeListener('data', onData);
@@ -134,40 +173,82 @@ function queryTermSize({ keepAlive = false } = {}) {
     }
     resolve(size);
   }
-  const timeout = setTimeout(() => finish(windowSize), TERM_QUERY_TIMEOUT);
+  const timeout = setTimeout(() => finish(cellSize || windowSize), TERM_QUERY_TIMEOUT);
 
   if (!keepAlive) {
     process.stdin.setRawMode(true);
     process.stdin.resume();
   }
 
-  let buf = '';
+  // Terminals answer queries in order and practically all answer DA1, so its
+  // reply means every size report has arrived: finish then instead of
+  // waiting out timeouts, without leaving a late reply to leak into the shell.
+  // A short grace covers terminals that answer out of order or skip DA1.
+  // tmux answers DA1 itself, so in tmux the sentinel goes through passthrough
+  // to the outer terminal, after the transfer probes it orders (startup only).
+  const tmux = !!process.env.TMUX;
+  const useSentinel = !tmux || !keepAlive;
+  // The Kitty transfer probes ride on the same sentinel (startup only)
+  const probe = useSentinel && !keepAlive ? fileProbeQuery() : '';
+  let buf = '', sawDa1 = false;
+  let frameReplies = holdFrames(true, keepAlive && useSentinel);
+  const grace = () => {
+    fallbackTimer ??= setTimeout(() => finish(cellSize || windowSize), TERM_SENTINEL_GRACE);
+  };
   const onData = (data) => {
     buf += data.toString();
     const cell = buf.match(/\x1b\[6;(\d+);(\d+)t/);
+    // Precedes the CSI 16t reply, so it is seen first
+    const scaled = buf.match(/\x1b\]1337;ReportCellSize=([\d.]+);([\d.]+);([\d.]+)/);
+    if (scaled && +scaled[1] > 0 && +scaled[2] > 0 && +scaled[3] > 0) reportedCell ??= { height: +scaled[1], width: +scaled[2], scale: +scaled[3] };
     if (cell && +cell[1] > 0 && +cell[2] > 0) {
-      finish({ cellHeight: +cell[1], cellWidth: +cell[2] });
-      return;
+      // A CSI 16t reply equal to the reported points is in points (iTerm2), so it needs
+      // the scale; WezTerm answers both, but CSI 16t there is already in pixels
+      const r = reportedCell;
+      cellSize ??= r && r.scale > 1 && Math.abs(cell[1] - r.height) < 1 && Math.abs(cell[2] - r.width) < 1
+        ? { cellHeight: Math.round(r.height * r.scale), cellWidth: Math.round(r.width * r.scale), points: { width: r.width, scale: r.scale } }
+        : { cellHeight: +cell[1], cellWidth: +cell[2] };
     }
     const window = buf.match(/\x1b\[4;(\d+);(\d+)t/);
-    if (window && +window[1] > 0 && +window[2] > 0 && !windowSize) {
-      windowSize = { height: +window[1], width: +window[2] };
+    if (window && +window[1] > 0 && +window[2] > 0) windowSize ??= { height: +window[1], width: +window[2] };
+    if (probe) checkFileProbeReply(buf);
+    // Replies to frames sent before the query come first; they are not the sentinel
+    for (let m; frameReplies && (m = DA1.exec(buf)); frameReplies--) buf = buf.slice(0, m.index) + buf.slice(m.index + m[0].length);
+    const da1 = DA1.test(buf);
+    sawDa1 ||= da1;
+    buf = buf.slice(-256);
+    if (useSentinel) {
+      if (da1 && cellSize) finish(cellSize);
+      else if (da1 || cellSize) grace();
+      // Window size only and no DA1: same fallback delay as without the sentinel
+      else if (windowSize) fallbackTimer ??= setTimeout(() => finish(cellSize || windowSize), TERM_PIXEL_FALLBACK_DELAY);
+      return;
+    }
+    if (cellSize) {
+      finish(cellSize);
+      return;
+    }
+    if (windowSize && !fallbackTimer) {
       fallbackTimer = setTimeout(() => finish(windowSize), TERM_PIXEL_FALLBACK_DELAY);
     }
   };
   process.stdin.on('data', onData);
 
-  process.stdout.write('\x1b[16t\x1b[14t');
+  const sentinel = !useSentinel ? '' : tmux ? wrapKitty('\x1b[c') : '\x1b[c';
+  // Answered by iTerm2 and WezTerm, ignored elsewhere
+  process.stdout.write(`\x1b]1337;ReportCellSize\x1b\\\x1b[16t\x1b[14t${probe}${sentinel}`);
   return promise;
 }
 
 // Get terminal info
 // keepAlive: true during operation (SIGWINCH) to avoid killing stdin
-async function getTermInfo({ keepAlive = false } = {}) {
+// previous: the current geometry during a resize. A reply that came too late
+// (a slow link busy with frames) keeps its cell size rather than the default.
+async function getTermInfo({ keepAlive = false, previous } = {}) {
   const reportedSize = await queryTermSize({ keepAlive });
   const cols = process.stdout.columns || 80;
   const rows = process.stdout.rows || 24;
-  if (reportedSize) {
+  if (reportedSize?.cellWidth || (reportedSize?.width >= cols && reportedSize.height >= rows)) {
     // The window can contain padding; only CSI 16t reports the true cell size.
     const cellWidth = reportedSize.cellWidth || Math.floor(reportedSize.width / cols);
     const cellHeight = reportedSize.cellHeight || Math.floor(reportedSize.height / rows);
@@ -175,393 +256,570 @@ async function getTermInfo({ keepAlive = false } = {}) {
     const height = cellHeight * rows;
     const zoom = calcZoom(cellWidth);
     const sizeSource = reportedSize.cellWidth ? 'cell' : 'window';
+    setImageShift(reportedSize.imageShiftX || 0);
     return { cols, rows, width, height, cellWidth, cellHeight, zoom, sizeSource };
   }
 
-  const cellWidth = parseInt(process.env.CASTY_CELL_WIDTH) || 10;
-  const cellHeight = parseInt(process.env.CASTY_CELL_HEIGHT) || 20;
+  const known = previous && previous.sizeSource !== 'fallback';
+  const cellWidth = known ? previous.cellWidth : Math.max(1, parseInt(process.env.CASTY_CELL_WIDTH) || 10);
+  const cellHeight = known ? previous.cellHeight : Math.max(1, parseInt(process.env.CASTY_CELL_HEIGHT) || 20);
   const zoom = calcZoom(cellWidth);
   return {
     cols, rows,
     width: cols * cellWidth,
     height: rows * cellHeight,
-    cellWidth, cellHeight, zoom, sizeSource: 'fallback',
+    cellWidth, cellHeight, zoom, sizeSource: known ? previous.sizeSource : 'fallback',
   };
 }
 
 async function main() {
-  // Phase 1: Read the initial zoom before launching Chrome; media starts in parallel.
-  // getTermInfo() must complete fully before input handling starts.
-  const mediaP = config.media ? startMedia(config) : null;
   const term = await getTermInfo();
-  const browser = await startBrowser(term.zoom, headlessShellPath);
-  const media = mediaP ? await mediaP : null;
-
-  // Reserve a row each for the title, tabs, and navigation.
-  let currentTerm = term;
-  const pageRows = t => Math.max(1, t.rows - TOOLBAR_ROWS);
-  setDisplaySize(term.cols, pageRows(term), TOOLBAR_ROWS);
-
-  // Phase 2: CDP connection + page setup
-  const preparePage = (t, targetId) => setupPage(browser, {
-    ...t, height: pageRows(t) * t.cellHeight, nativeScale: term.zoom, targetId,
-    mediaPort: media?.port || 0, mediaToken: media?.token || '',
-  });
-  const first = await preparePage(term);
-  const { cssWidth, cssHeight } = first;
-  let client = first.client;
-  let activeId = first.targetId;
-  const tabs = new Map([[activeId, { id: activeId, client, url: 'about:blank' }]]);
-  const navigation = new EventEmitter();
-  const browserClient = new CDPClient();
-  browserClient.on('error', err => console.error('casty: browser CDP error:', err.message));
-  await browserClient.connect(browser.wsUrl);
-
-  let renderPaused = false;
-  const pauseRender = (p = true) => {
-    renderPaused = p;
-    if (p) resetFrameCache();
-  };
-
-  // input.js converts terminal device pixels to viewport CSS pixels.
-  const cssCellW = term.cellWidth;
-  const cssCellH = term.cellHeight;
-  // Standard Kitty output uses PNG; bcon also supports adaptive JPEG files.
-  const screenshotFormat = selectCaptureFormat(config.format);
-
-  console.error(`casty: ${term.width}x${term.height} cell=${term.cellWidth.toFixed(0)}x${term.cellHeight.toFixed(0)} size=${term.sizeSource} zoom=${term.zoom.toFixed(2)} mouse=${mouseFormat} tracking=${mouseMode} transport=${transport} format=${screenshotFormat}${screenshotFormat === 'jpeg' ? ' (adaptive)' : ''}`);
-  if (mouseTraceFile) console.error(`casty: mouse trace ${mouseTraceFile}`);
-  traceMouse('mouse-geometry', { cellWidth: term.cellWidth, cellHeight: term.cellHeight, zoom: term.zoom });
-  traceMouse('viewport', { width: cssWidth, height: cssHeight, zoom: term.zoom, cols: term.cols, rows: term.rows, sizeSource: term.sizeSource });
-
-  hideCursor();
-  clearScreen();
-  enableMouse();
-
-  // Frame callback for screencast / captureScreenshot
-  // sendFrame includes cursor positioning (single write)
-  let urlBar = null;
-  function onFrame(data) {
-    if (renderPaused || urlBar?.editing) { traceMouse('frame-paused'); return; }
-    sendFrame(data);
-    if (urlBar) urlBar.renderIfDirty();
+  finishTransportProbe();
+  const tabs = new Map();
+  let settings;
+  function applySettings(next) {
+    if (settings && next.revision <= settings.revision) return;
+    settings = next;
+    Object.assign(config, next.preferences);
+    // Keep settings data on the private management origin. A navigation can
+    // replace the document between the URL check and the CDP command.
+    for (const tab of tabs.values()) if (tab.url === 'casty://settings') {
+      tab.client?.send('Runtime.evaluate', {
+        expression: `if (location.origin + location.pathname === ${JSON.stringify(pages.settingsUrl)})
+          window.dispatchEvent(new Event('casty-settings-changed'))`,
+      }).catch(() => {});
+    }
   }
-
-  // Phase 3: Start screencast
-  let { forceCapture, cleanup: screencastCleanup } = await startScreencast(client, {
-    width: cssWidth,
-    height: cssHeight,
-    format: screenshotFormat,
-    onFrame,
+  const { peer, browser } = await connectWindow({ zoom: term.zoom, headlessShellPath }, applySettings);
+  windowPeer = peer;
+  applySettings(browser.settings);
+  const requestedUrl = toURL(options.url?.trim() || config.homeUrl);
+  if (!requestedUrl) diagnostic('casty: Bookmark not found. Opening bookmarks.');
+  const url = requestedUrl || 'casty://bookmarks';
+  const strip = new TabBar();
+  const releaseOwners = new Map();
+  const sessionDownloads = new Map();
+  let mediaActivity = '';
+  function setActivity(kinds) {
+    mediaActivity = kinds.length ? '[' + kinds.map(k => k === 'audio' ? 'Mic' : 'Cam').join('+') + '] ' : '';
+    for (const tab of tabs.values()) {
+      if (tab.input) { tab.input.mediaActivity = mediaActivity; tab.input.render(); }
+    }
+  }
+  setActivity(browser.activity);
+  peer.on('activity', setActivity);
+  peer.on('downloadSaved', result => {
+    const item = sessionDownloads.get(result.guid);
+    if (item) {
+      item.name = result.name || item.name;
+      item.state = 'completed';
+    }
+    downloadSaved(result, [...tabs.values()].map(tab => tab.input).filter(Boolean));
+  });
+  peer.on('pageEvent', ({ id, method, params }) => {
+    tabs.get(id)?.client?.receiveEvent(method, params);
+  });
+  peer.handle = (method, { id, origin, kinds }) =>
+    method === 'permission' && active?.id === id && active.input?.requestMedia(origin, kinds);
+  let geometry = term, active = null, stream = null, queryingSize = false;
+  let shuttingDown = false, transition = Promise.resolve();
+  let delayedTimers = [], openingTimer;
+  const screenshotFormat = selectCaptureFormat(config.format);
+  const pages = createInternalPages({
+    getSettings: cached => cached ? settings : peer.request('readSettings'),
+    save: (kind, edit) => peer.request('save', { kind, edit }),
+    clearCache: () => {
+      if (!active?.client || shuttingDown) throw new Error('Window closed');
+      return active.client.send('Network.clearBrowserCache');
+    },
+    async openBookmark(url, requestId) {
+      const tab = active;
+      if (tab?.url !== 'casty://bookmarks') return false;
+      const { result } = await tab.client.send('Runtime.evaluate', {
+        expression: 'document.documentElement.dataset.openBookmark', returnByValue: true,
+      });
+      if (result.value !== requestId || tab !== active) return false;
+      await stream?.noteMotion();
+      await tab.client.send('Page.navigate', { url });
+      return true;
+    },
   });
 
-  // Force capture on page load events (debounced — multiple events fire close together)
-  let delayedTimers = [];
+  // Target events, tab commands and resizes share one active screencast.
+  function changeView(fn) {
+    const result = transition.then(() => !shuttingDown && fn());
+    transition = result.catch(err => {
+      if (!shuttingDown) diagnostic('casty: view error:', err.message);
+      return false;
+    });
+    return transition;
+  }
+  const toolbarRow = () => geometry.rows > TOOLBAR_ROWS ? TOOLBAR_ROWS : 1;
+  const tabRow = () => toolbarRow() === TOOLBAR_ROWS ? 2 : 0;
+  function viewport() {
+    const rows = Math.max(1, geometry.rows - toolbarRow());
+    const pixels = rows * geometry.cellHeight;
+    return { rows, pixels, width: Math.max(1, Math.round(geometry.width / geometry.zoom)),
+      height: Math.max(1, Math.round(pixels / geometry.zoom)) };
+  }
+  let titleLine;
+  function drawTabs(force = false) {
+    if (shuttingDown || !active) return;
+    const title = windowTitle(active.title);
+    if (title !== terminalTitle) {
+      // Save the terminal's original window title once and restore it on exit.
+      const save = terminalTitle === null ? '\x1b[22;2t' : '';
+      process.stdout.write(save + '\x1b]2;' + title + '\x1b\\');
+      terminalTitle = title;
+    }
+    if (tabRow()) {
+      const close = geometry.cols >= 3 ? '[x]' : '';
+      const caption = active.title ? 'Casty — ' + title.replace(/ \| casty$/, '') : 'Casty';
+      const line = padEndByWidth(caption, geometry.cols - close.length) + close;
+      if (force || line !== titleLine) {
+        process.stdout.write('\x1b7\x1b[1;1H\x1b[97m\x1b[48;5;236m' + line + '\x1b[0m\x1b8');
+        titleLine = line;
+      }
+    }
+    strip.draw(tabs, active, geometry.cols, tabRow(), force);
+  }
+  function loadIcon(tab) {
+    if (!tab.client || !tabRow() || tab.iconUrl === undefined || tab.iconRequest) return;
+    // Remember the attempt, including a missing icon, until this document or its icon changes.
+    const request = tab.iconRequest = {};
+    tab.client.send('Runtime.evaluate', {
+      expression: `(${pageIcon})(${JSON.stringify(tab.iconUrl)})`, awaitPromise: true, returnByValue: true,
+    }, 6000).then(({ result }) => {
+      const rgba = result?.value;
+      if (tabs.has(tab.id) && tab.iconRequest === request && typeof rgba === 'string' && /^[A-Za-z0-9+/]{1366}==$/.test(rgba)) {
+        tab.icon = rgba;
+        drawTabs();
+      }
+    }).catch(() => {});
+  }
+  async function watchMetadata(tab) {
+    if (tab.metadataWatch) return;
+    const watch = tab.metadataWatch = {};
+    let previous;
+    try {
+      while (tabs.has(tab.id) && tab.metadataWatch === watch && !shuttingDown) {
+        const { result } = await tab.client.send('Runtime.evaluate', {
+          expression: `(${nextTabMetadata})(${JSON.stringify(previous)})`, awaitPromise: true, returnByValue: true,
+        }, 0);
+        const value = result?.value;
+        if (tab.metadataWatch !== watch || typeof value?.title !== 'string' || typeof value.icon !== 'string') break;
+        const iconChanged = tab.iconUrl !== value.icon;
+        if (iconChanged) {
+          tab.iconUrl = value.icon;
+          tab.icon = null;
+          tab.iconRequest = null;
+          loadIcon(tab);
+        }
+        previous = value;
+        if (iconChanged || tab.title !== value.title) { tab.title = value.title; drawTabs(); }
+      }
+    } catch { /* Navigation or tab closure destroys the execution context. */ }
+    finally { if (tab.metadataWatch === watch) tab.metadataWatch = null; }
+  }
+  function loaded(tab) {
+    if (shuttingDown) return;
+    closeDocumentReady(tab);
+    if (!tab.opening) tab.input.waitForDocument(false);
+    if (tab === active) delayedCapture();
+    void watchMetadata(tab);
+  }
   function delayedCapture() {
+    if (shuttingDown) return;
+    for (const t of delayedTimers) clearTimeout(t);
+    delayedTimers = DELAYED_CAPTURE_MS.filter(Boolean).map(ms => setTimeout(() => stream?.forceCapture(), ms));
+    stream?.forceCapture();
+  }
+  function update(tab, url) {
+    url = pages.display(url);
+    tab.url = url;
+  }
+  function cancelCloseHandoff(tab) {
+    if (tab.closing?.selected) {
+      tab.closing.selected(null);
+      tab.closing.selected = null;
+    }
+  }
+  function closeDocumentReady(tab) {
+    const closing = tab.closing;
+    if (!closing) return;
+    closing.documentReady = true;
+    if (closing.retry) requestPageClose(tab);
+  }
+  function requestPageClose(tab) {
+    const closing = tab.closing;
+    closing.documentReady = closing.retry = false;
+    void tab.client.send('Page.close').catch(err => {
+      if (tab.closing !== closing || shuttingDown || !tabs.has(tab.id)) return;
+      // During a renderer swap Chrome can reject Page.close before the new
+      // document is active. Its commit or load may already have been reported.
+      if (err.message === 'Not attached to an active page') {
+        closing.retry = true;
+        if (closing.documentReady) requestPageClose(tab);
+        return;
+      }
+      cancelCloseHandoff(tab);
+      tab.closing = null;
+      diagnostic('casty: close error:', err.message);
+    });
+  }
+  async function prepare(tab) {
+    const { pixels } = viewport();
+    const id = tab.id;
+    const mediaTab = browser.mediaPort && { navigate: origin => peer.request('document', { id, origin }) };
+    if (shuttingDown) throw new Error('Window closed');
+    const client = new WindowPage(peer, id);
+    tabs.set(id, tab);
+    tab.client = client;
+    client.on('error', err => diagnostic('casty: page CDP error:', err.message));
+    tab.input = startInputHandling(client, geometry.cellWidth, geometry.cellHeight, geometry.zoom, bindings,
+      (paused = true) => { tab.paused = paused; if (paused && tab === active) resetFrameCache(); },
+      () => { if (tab === active) stream?.forceCapture(); },
+      () => tab === active && stream?.noteMotion(),
+      { macOption, lineScroll: config.scrollStep === 'line' || (config.scrollStep === 'auto' && macOption), pages, toolbarRow, sessionDownloads, initiallyActive: tab === active, ready: false, queryingSize: () => queryingSize, streamingMotion: () => tab === active && stream?.motion, tabs: { row: tabRow, hit: (col, middle) => strip.action(col, middle), act, releaseOwners,
+        title: () => tab.title,
+        dialogChanged: () => drawTabs(),
+        hasDialog: () => [...tabs.values()].some(item => item.input?.hasDialog),
+        beginLink: background => peer.request('beginLink', { id, background }),
+        endLink: () => peer.request('endLink', { id }).catch(() => {}),
+        forward: str => active?.input?.receive(str) } });
+    tab.input.mediaActivity = mediaActivity;
+    tab.input.setFrame({ id, url: tab.url || 'about:blank' });
+    client.on('Page.frameNavigated', ({ frame }) => {
+      if (frame.parentId) return;
+      closeDocumentReady(tab);
+      tab.input.cancelMedia();
+      tab.metadataWatch = null;
+      tab.title = '';
+      tab.iconUrl = undefined;
+      tab.iconRequest = null;
+      tab.icon = null;
+      if (frame.url !== 'about:blank') tab.opening = false;
+      update(tab, frame.url + (frame.urlFragment || ''));
+      void watchMetadata(tab);
+      if (tab === active) delayedCapture();
+      drawTabs();
+    });
+    client.on('Page.javascriptDialogOpening', () => {
+      if (!tab.closing) return;
+      cancelCloseHandoff(tab);
+      const from = tab.closing.from;
+      if (from !== tab.id) void changeView(() => active.id === from && tabs.has(id) && tab.input.hasDialog && display(tab));
+    });
+    client.on('Page.javascriptDialogClosed', ({ result }) => {
+      if (!result) tab.closing = null;
+    });
+    client.on('Page.domContentEventFired', () => loaded(tab));
+    client.on('Page.loadEventFired', () => loaded(tab));
+    client.on('Page.frameStoppedLoading', ({ frameId }) => {
+      if (frameId === id && !tab.opening) tab.input.waitForDocument(false);
+    });
+    client.on('Page.navigatedWithinDocument', () => { if (tab === active) delayedCapture(); });
+    await client.connect(`ws://127.0.0.1:${browser.port}/devtools/page/${id}`);
+    if (shuttingDown) throw new Error('Window closed');
+    const prepared = await setupPage(browser, {
+      width: geometry.width, height: pixels, zoom: geometry.zoom,
+      nativeScale: browser.nativeScale, targetId: id, mediaPort: browser.mediaPort, mediaTab,
+      session: client,
+    });
+    if (shuttingDown) throw new Error('Window closed');
+    tab.view = { width: prepared.cssWidth, height: prepared.cssHeight, zoom: geometry.zoom };
+    return prepared;
+  }
+  async function stopStream() {
+    clearTimeout(openingTimer);
     for (const t of delayedTimers) clearTimeout(t);
     delayedTimers = [];
-    for (const ms of DELAYED_CAPTURE_MS) {
-      if (ms === 0) forceCapture();
-      else delayedTimers.push(setTimeout(() => forceCapture(), ms));
+    if (!stream) return;
+    const previous = stream;
+    stream = null;
+    await stopScreencast(previous.client, previous.cleanup);
+  }
+  async function startStream(tab, motion) {
+    const next = await startScreencast(tab.client, { ...tab.view, format: screenshotFormat, motion,
+      playback: screenshotFormat === 'jpeg' || (process.platform === 'linux' && transport !== 'inline'),
+      onFrame(data) {
+        if (shuttingDown || active !== tab || (tab.paused && !tab.repaintPaused) || tab.opening) return;
+        tab.repaintPaused = false;
+        sendFrame(data);
+        tab.input.renderIfDirty();
+      },
+    });
+    if (shuttingDown) return stopScreencast(tab.client, next.cleanup);
+    stream = next;
+    stream.client = tab.client;
+  }
+  async function display(tab, resize = false, selected) {
+    if (shuttingDown || !tab) return false;
+    if (!resize && tab === active && stream) return;
+    const { rows, width, height } = viewport();
+    const previous = active;
+    const stopped = stopStream();
+    tab.input?.ready(false);
+    // A popup can open a dialog before its setup commands finish.
+    if (previous !== tab) {
+      if (previous && tabs.has(previous.id)) cancelCloseHandoff(previous);
+      previous?.input?.setActive(false);
+      active = tab;
+      tab.input?.setActive(true);
     }
-  }
-  let shuttingDown = false;
-  let viewTransition = Promise.resolve();
-  function changeView(work) {
-    viewTransition = viewTransition.then(() => {
-      if (!shuttingDown) return work();
-    }).catch(err => console.error('casty: view error:', err.message));
-    return viewTransition;
-  }
-
-  function publishTabs() {
-    navigation.emit('tabsChanged', [...tabs.values()], activeId);
-  }
-
-  async function readTabTitle(tab) {
-    const url = tab.url;
     try {
-      const { result } = await tab.client.send('Runtime.evaluate', {
-        expression: 'document.title', returnByValue: true,
-      }, 1500);
-      if (tabs.has(tab.id) && tab.url === url && result.value && tab.title !== result.value) {
-        tab.title = result.value;
-        publishTabs();
+      const preparing = !tab.client && prepare(tab);
+      selected?.(tab.input);
+      if (preparing) await preparing;
+      if (!tabs.has(tab.id) || shuttingDown) return;
+      if (previous !== tab) await peer.request('activate', { id: tab.id });
+      await stopped;
+      if (shuttingDown) return;
+      setDisplaySize(geometry.cols, rows, !previous || resize === 'terminal', toolbarRow());
+      if (!previous) clearScreen();
+      else if (resize === 'terminal') clearForResize();
+      else resetFrameCache();
+      tab.input.updateCellSize(geometry.cellWidth, geometry.cellHeight, geometry.zoom);
+      tab.input.render();
+      drawTabs(resize === 'terminal');
+      if (tab.opening) {
+        openingTimer = setTimeout(() => {
+          if (tab === active && tab.opening) clearPageFrame();
+        }, Math.max(0, tab.opening + 400 - Date.now()));
       }
-    } catch {}
-  }
-
-  function watchPage(tab) {
-    tab.frameId = tab.id;
-    const setLoading = loading => {
-      tab.loading = loading;
-      if (tab.id === activeId) navigation.emit('loadingChanged', loading);
-    };
-    tab.client.on('error', err => console.error('casty: page CDP error:', err.message));
-    tab.client.on('Page.frameStartedLoading', ({ frameId }) => {
-      if (frameId === tab.frameId) setLoading(true);
-    });
-    tab.client.on('Page.frameStoppedLoading', ({ frameId }) => {
-      if (frameId === tab.frameId) setLoading(false);
-    });
-    tab.client.on('Page.frameNavigated', ({ frame }) => {
-      if (!frame.parentId) tab.frameId = frame.id;
-    });
-    tab.client.on('Page.loadEventFired', () => {
-      setLoading(false);
-      void readTabTitle(tab);
-    });
-    tab.client.on('Page.javascriptDialogOpening', data => {
-      tab.dialogOpen = data.type;
-      navigation.emit('Page.javascriptDialogOpening', data, tab.client);
-    });
-    tab.client.on('Page.javascriptDialogClosed', data => {
-      if (tab.dialogOpen === 'beforeunload' && !data.result) setLoading(false);
-      tab.dialogOpen = false;
-      navigation.emit('Page.javascriptDialogClosed', data, tab.client);
-    });
-    for (const event of ['Page.domContentEventFired', 'Page.loadEventFired', 'Page.frameNavigated',
-      'Page.navigatedWithinDocument']) {
-      tab.client.on(event, data => {
-        if (tab.id === activeId) navigation.emit(event, data);
-      });
-    }
-    // The page session configured download events in setupPage.
-    for (const event of ['Browser.downloadWillBegin', 'Browser.downloadProgress']) {
-      tab.client.on(event, data => navigation.emit(event, data));
-    }
-  }
-
-  async function selectTab(id) {
-    const tab = tabs.get(id);
-    if (!tab || id === activeId) return;
-    const t = currentTerm;
-    const width = Math.round(t.width / t.zoom);
-    const height = Math.round(pageRows(t) * t.cellHeight / t.zoom);
-    if (!tab.client) {
-      const prepared = await preparePage(t, id);
-      if (!tabs.has(id) || shuttingDown) { prepared.client.close(); return; }
-      tab.client = prepared.client;
-      watchPage(tab);
-    } else if (!tab.dialogOpen) {
-      await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
-    }
-    await browserClient.send('Target.activateTarget', { targetId: id });
-    if (!tabs.has(id) || shuttingDown) return;
-    for (const timer of delayedTimers) clearTimeout(timer);
-    delayedTimers = [];
-    const previous = tabs.get(activeId);
-    client = tab.client;
-    activeId = id;
-    if (previous) await stopScreencast(previous.client, screencastCleanup);
-    else screencastCleanup();
-    if (!tabs.has(id) || shuttingDown) return;
-    clearScreen();
-    const info = tab.dialogOpen ? null : await client.send('Page.getFrameTree', {}, 1500).catch(() => null);
-    const frame = info?.frameTree?.frame || { id, url: tab.url || 'about:blank' };
-    tab.frameId = frame.id;
-    navigation.emit('tabSelected', { ...frame, loading: tab.loading });
-    publishTabs();
-    if (tab.dialogOpen) await tab.client.setViewport({ width, height, zoom: t.zoom, nativeScale: term.zoom });
-    ({ forceCapture, cleanup: screencastCleanup } = await startScreencast(client, {
-      width, height, format: screenshotFormat, onFrame,
-    }));
-    forceCapture();
-    void readTabTitle(tab);
-  }
-
-  const select = id => changeView(() => selectTab(id));
-  const tabActions = {
-    client: () => client,
-    select,
-    cycle: delta => changeView(() => {
-      const ids = [...tabs.keys()];
-      const index = ids.indexOf(activeId);
-      return selectTab(ids[(index + delta + ids.length) % ids.length]);
-    }),
-    open: () => changeView(async () => {
-      const { targetId } = await browserClient.send('Target.createTarget', { url: 'about:blank' });
-      tabs.set(targetId, { id: targetId, url: 'about:blank' });
-      await selectTab(targetId);
-      if (activeId === targetId) {
-        const homeUrl = toURL(config.homeUrl) || config.homeUrl;
-        await client.send('Page.navigate', { url: homeUrl });
+      if (tab.view.width !== width || tab.view.height !== height || tab.view.zoom !== geometry.zoom) {
+        const view = { width, height, zoom: geometry.zoom };
+        await tab.client.setViewport({ ...view, nativeScale: browser.nativeScale });
+        tab.view = view;
       }
-    }),
-    close: (id = activeId) => changeView(async () => {
-      if (!tabs.has(id)) return;
-      if (tabs.size === 1) return shutdown();
-      if (id === activeId) {
-        const ids = [...tabs.keys()];
-        const index = ids.indexOf(id);
-        await selectTab(ids[index + 1] || ids[index - 1]);
+      traceMouse('viewport', { width, height, zoom: geometry.zoom, cols: geometry.cols, rows: geometry.rows, sizeSource: geometry.sizeSource });
+      if (shuttingDown) return;
+      tab.repaintPaused = !!resize && tab.paused;
+      // A paused editor needs a screenshot of the committed viewport.
+      await startStream(tab, !!resize && !tab.paused);
+    } catch (err) {
+      await stopped;
+      if (previous !== tab && previous?.view && tabs.has(previous.id) && !shuttingDown) {
+        tab.input?.setActive(false);
+        active = previous;
+        previous.input.ready(false);
+        previous.input.setActive(true);
+        tab.input?.ready();
+        await peer.request('activate', { id: previous.id }).catch(() => {});
+        previous.input.render();
+        drawTabs(true);
+        await startStream(previous, false);
+      } else if (resize !== 'terminal' && tab.view && !shuttingDown) {
+        await startStream(tab, false);
       }
-      if (tabs.has(id)) await browserClient.send('Target.closeTarget', { targetId: id });
-    }),
-  };
-
-  urlBar = startInputHandling(navigation, cssCellW, cssCellH, term.zoom, bindings, pauseRender, () => forceCapture(), tabActions);
-  watchPage(tabs.get(activeId));
-  publishTabs();
-  navigation.on('Page.domContentEventFired', delayedCapture);
-  navigation.on('Page.loadEventFired', delayedCapture);
-  navigation.on('Page.frameNavigated', ({ frame }) => {
-    if (!frame.parentId) delayedCapture();
-  });
-  navigation.on('Page.navigatedWithinDocument', delayedCapture);
-
-  browserClient.on('Target.targetCreated', ({ targetInfo }) => {
-    const { targetId: id, title, url, openerId } = targetInfo;
-    if (!tabs.has(openerId) || tabs.has(id)) return;
-    tabs.set(id, { id, title, url });
-    publishTabs();
-    if (!tabs.get(activeId)?.dialogOpen) void select(id);
-  });
-  browserClient.on('Target.targetInfoChanged', ({ targetInfo }) => {
-    const { targetId: id, title, url } = targetInfo;
-    const tab = tabs.get(id);
-    if (!tab) return;
-    const nextTitle = url === tab.url && title === url ? tab.title : title;
-    if (tab.title === nextTitle && tab.url === url) return;
-    Object.assign(tab, { title: nextTitle, url });
-    publishTabs();
-  });
-  browserClient.on('Target.targetDestroyed', ({ targetId }) => {
-    const tab = tabs.get(targetId);
-    if (!tab) return;
-    tabs.delete(targetId);
-    tab.client?.close();
+      throw err;
+    } finally {
+      // Terminal resizes release their input after any geometry rollback.
+      if (!shuttingDown && resize !== 'terminal') active?.input?.ready();
+    }
+    for (const item of tabs.values()) loadIcon(item);
+  }
+  async function remove(id) {
     if (shuttingDown) return;
-    publishTabs();
-    if (targetId === activeId) {
-      if (tabs.size) void select(tabs.keys().next().value);
-      else void shutdown();
+    const ids = [...tabs.keys()], index = ids.indexOf(id);
+    if (index < 0) return;
+    const tab = tabs.get(id);
+    tabs.delete(id);
+    tab.input?.cancelMedia();
+    tab.input?.releaseOwnership();
+    tab.input?.setActive(false);
+    tab.client?.close();
+    try {
+      if (!tabs.size) return shutdown();
+      if (active === tab) {
+        const next = tabs.get(tab.openerId) || tabs.get(ids[index + 1] || ids[index - 1]);
+        await display(next, false, tab.closing?.selected);
+      } else drawTabs();
+    } finally { cancelCloseHandoff(tab); }
+  }
+  async function openPage(tab, url, selected) {
+    tab.opening = url !== 'about:blank' && Date.now();
+    if (tab.opening) {
+      // An address editor opened by typeahead should start at the requested URL.
+      tab.input.setUrl(pages.display(url), true);
+      tab.input.waitForDocument(true);
     }
-  });
-  await browserClient.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] });
+    await display(tab, false, selected);
+    if (shuttingDown || !tabs.has(tab.id)) return;
+    const finishOpening = () => {
+      tab.input.waitForDocument(false);
+      if (!tab.opening) return;
+      tab.opening = false;
+      if (tab === active) delayedCapture();
+    };
+    // The view queue must be free while Chrome waits for response headers.
+    tab.input.navigateTo(url).then(({ errorText, loaderId, isDownload }) => {
+      if (errorText || !loaderId || isDownload) finishOpening();
+    }, err => {
+      finishOpening();
+      if (!shuttingDown && tabs.has(tab.id)) diagnostic('casty: navigate error:', err.message);
+    });
+  }
+  function act(name, id, selected) {
+    return changeView(async () => {
+      const ids = [...tabs.keys()];
+      if (name === 'tab_new') {
+        const url = id || toURL(config.homeUrl) || 'about:blank';
+        const targetId = await peer.request('create');
+        const tab = tabs.get(targetId) || { id: targetId, url: 'about:blank' };
+        tabs.set(targetId, tab);
+        try {
+          await prepare(tab);
+          await openPage(tab, url, selected);
+        } catch (err) {
+          await peer.request('closeTab', { id: targetId }).catch(() => {});
+          await remove(targetId);
+          throw err;
+        }
+      } else if (name === 'tab_close') {
+        const tab = tabs.get(id || active.id);
+        if (!tab || tab.closing) return;
+        // Only target destruction commits a close. Neither a busy renderer
+        // nor its confirmation should hold up other window commands.
+        tab.closing = { from: active.id, selected: tab === active && !tab.input.hasDialog ? selected : null };
+        requestPageClose(tab);
+        if (tab.closing.selected) return 'closing';
+        if (tab === active && tab.input.hasDialog) selected?.(null);
+      } else if (name === 'tab_select') return display(tabs.get(id), false, selected);
+      else if (name === 'tab_previous' || name === 'tab_next') {
+        const delta = name === 'tab_previous' ? -1 : 1;
+        await display(tabs.get(ids[(ids.indexOf(active.id) + delta + ids.length) % ids.length]), false, selected);
+      }
+    });
+  }
 
-  // Fast local pages can finish loading before capture and input listeners exist.
-  const firstClient = client;
-  firstClient.send('Page.navigate', { url }).then(result => {
-    if (client === firstClient && (result.errorText || result.isDownload)) navigation.emit('loadingChanged', false);
-  }).catch(e => {
-    if (client === firstClient) navigation.emit('loadingChanged', false);
-    console.error('casty: navigate error:', e.message);
+  onSignal = () => shutdown();
+  peer.on('opened', ({ info, background }) => {
+    void changeView(async () => {
+      const tab = { id: info.targetId, openerId: info.openerId, title: info.title, url: pages.display(info.url) };
+      tabs.set(tab.id, tab);
+      try {
+        if (!background) await display(tab);
+        else {
+          await prepare(tab);
+          drawTabs();
+        }
+      } catch (err) {
+        await peer.request('closeTab', { id: tab.id }).catch(() => {});
+        await remove(tab.id);
+        throw err;
+      }
+    });
   });
+  peer.on('changed', info => {
+    const tab = tabs.get(info.targetId);
+    if (tab) { update(tab, info.url); drawTabs(); }
+  });
+  peer.on('destroyed', id => { void changeView(() => remove(id)); });
+  peer.on('close', () => { void shutdown('browser connection closed'); });
+  let firstTab;
+  try {
+    firstTab = { id: await peer.request('create'), url: 'about:blank' };
+    await prepare(firstTab);
+  } catch (err) { if (shuttingDown) return; throw err; }
+  if (shuttingDown) return;
 
-  async function shutdown() {
+  diagnostic(`casty: ${term.width}x${term.height} cell=${term.cellWidth}x${term.cellHeight} size=${term.sizeSource} zoom=${term.zoom.toFixed(2)} mouse=${mouseFormat} tracking=${mouseMode} transport=${transport} format=${screenshotFormat} macOption=${macOption}`);
+  if (mouseTraceFile) diagnostic(`casty: mouse trace ${mouseTraceFile}`);
+  restoreDisplay = () => {
+    restoreDisplay = null;
+    strip.draw(tabs, active, geometry.cols, 0);
+    clearScreen();
+  };
+  hideCursor();
+  enableMouse();
+  await changeView(() => openPage(firstTab, url));
+  if (shuttingDown) return;
+
+  async function shutdown(reason) {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.error('casty: shutting down...');
-    renderPaused = true;           // Stop rendering first
-    for (const timer of delayedTimers) clearTimeout(timer);
-    try {
-      await stopScreencast(client, screencastCleanup);  // Stop screencast (disables pending captures)
-      await browserClient.send('Browser.close').catch(() => {});
-    } catch {}
-    for (const tab of tabs.values()) tab.client?.close();
-    browserClient.close();
-    browser.proc.kill();
-    await media?.cleanup();
+    onSignal = () => process.exit(0);
+    pages.close();
+    void stopStream().catch(() => {});
+    await finishFrames();
+    active?.input?.setActive(false);
+    restoreDisplay?.();
     disableMouse();
     showCursor();
-    try { process.stdin.setRawMode(false); } catch {}
-    clearScreen();                 // Clear after everything is stopped — no re-render risk
-    cleanupTmp();
+    try { process.stdin.setRawMode(false); process.stdin.pause(); } catch {}
+    diagnostic(`casty: ${reason || 'shutting down...'}`);
+    await peer.request('leave', {}, 6500).catch(() => {});
+    for (const tab of tabs.values()) tab.client?.close();
+    peer.socket.end();
     process.exit(0);
   }
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
-  process.on('SIGHUP', shutdown);
-
-  // SIGWINCH: Follow resize + font size changes
-  // Debounce bursts and serialize resizing with tab changes.
-  const queueResize = coalesceResize(changeView, handleResize);
-  let resizeTimer = null;
+  let resizeTimer, lastWinch = 0, resizeQueued = false;
+  function resize() {
+    if (shuttingDown || resizeQueued) return;
+    resizeQueued = true;
+    return changeView(async () => {
+      resizeQueued = false; // Read the latest geometry when this resize reaches the queue.
+      if (deferResizeDuringPaste(resize)) return;
+      queryingSize = true;
+      let t;
+      try { t = await getTermInfo({ keepAlive: true, previous: geometry }); }
+      finally { queryingSize = false; }
+      if (shuttingDown) return;
+      if (['cols', 'rows', 'cellHeight', 'cellWidth'].every(k => t[k] === geometry[k])) {
+        if (refreshFrameOrigin() && active) {
+          resetFrameCache();
+          drawTabs(true);
+          active.repaintPaused = active.paused;
+          void stream?.redraw();
+        }
+        return;
+      }
+      const previous = geometry, previousView = active?.view;
+      geometry = t;
+      const v = viewport();
+      diagnostic(`casty: resize ${v.width}x${v.height} (dev:${t.width}x${v.pixels}) cell:${t.cellWidth}x${t.cellHeight} size:${t.sizeSource} zoom:${t.zoom.toFixed(2)}`);
+      disableDedup(3000);
+      try { await display(active, 'terminal'); }
+      catch (error) {
+        if (shuttingDown) return;
+        geometry = previous;
+        setDisplaySize(previous.cols, viewport().rows, true, toolbarRow());
+        active?.input?.updateCellSize(previous.cellWidth, previous.cellHeight, previous.zoom);
+        active?.input?.render();
+        drawTabs(true);
+        if (previousView && active && !stream && !shuttingDown) {
+          await active.client.setViewport({ ...previousView, nativeScale: browser.nativeScale }).catch(() => {});
+          active.view = previousView;
+          active.repaintPaused = active.paused;
+          await startStream(active, false);
+        }
+        throw error;
+      } finally {
+        if (!shuttingDown) active?.input?.ready();
+      }
+    });
+  }
   process.on('SIGWINCH', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(queueResize, 150);
+    const now = Date.now(), burst = now - lastWinch < 300;
+    lastWinch = now;
+    traceMouse('winch', { burst });
+    if (burst) resizeTimer = setTimeout(resize, 150);
+    else void resize();
   });
-  // Direct screenshot — bypasses screencast's capturing flag
-  const screenshotOpts = { format: screenshotFormat, optimizeForSpeed: true, captureBeyondViewport: false };
-  if (screenshotFormat === 'jpeg') screenshotOpts.quality = 85;
-  async function directCapture() {
-    try {
-      const { data } = await client.send('Page.captureScreenshot', screenshotOpts);
-      if (data) onFrame(data);
-    } catch {}
-  }
+  if ((process.stdout.columns || 80) !== term.cols || (process.stdout.rows || 24) !== term.rows) void resize();
 
-  async function handleResize() {
-    try {
-      // Stop old screencast FIRST to prevent stale frames
-      await stopScreencast(client, screencastCleanup);
-
-      const t = await getTermInfo({ keepAlive: true });
-      currentTerm = t;
-      const vh = pageRows(t) * t.cellHeight;
-      const cw = Math.round(t.width / t.zoom);
-      const ch = Math.round(vh / t.zoom);
-      setDisplaySize(t.cols, pageRows(t), TOOLBAR_ROWS);
-      console.error(`casty: resize ${cw}x${ch} (dev:${t.width}x${vh}) cell:${t.cellWidth}x${t.cellHeight} size:${t.sizeSource} zoom:${t.zoom.toFixed(2)}`);
-
-      clearScreen();
-      urlBar.render();
-      resetFrameCache();
-      disableDedup(3000); // Force re-send for 3s (bcon may not display first frame)
-
-      const metricsUpdate = client.setViewport({ width: cw, height: ch, zoom: t.zoom, nativeScale: term.zoom });
-      // Input after this point must use the new geometry and queue behind the metrics update.
-      urlBar.updateCellSize(t.cellWidth, t.cellHeight, t.zoom);
-      await metricsUpdate;
-      traceMouse('viewport', { width: cw, height: ch, zoom: t.zoom, cols: t.cols, rows: t.rows, sizeSource: t.sizeSource });
-
-      // Wait for Chrome to finish re-rendering by watching for a screencast frame
-      await new Promise(resolve => {
-        const onFirstFrame = ({ sessionId }) => {
-          client.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-          client.removeListener('Page.screencastFrame', onFirstFrame);
-          resolve();
-        };
-        client.on('Page.screencastFrame', onFirstFrame);
-        client.send('Page.startScreencast', {
-          format: 'jpeg', quality: 10,
-          maxWidth: Math.round(cw / 4), maxHeight: Math.round(ch / 4),
-          everyNthFrame: 1,
-        }).catch(() => resolve());
-        setTimeout(() => {
-          client.removeListener('Page.screencastFrame', onFirstFrame);
-          resolve();
-        }, 2000);
-      });
-      await client.send('Page.stopScreencast').catch(() => {});
-
-      // Capture hi-res frame (Chrome has finished rendering)
-      await directCapture();
-      urlBar.render();
-
-      // Restart screencast for ongoing change detection
-      ({ forceCapture, cleanup: screencastCleanup } = await startScreencast(client, {
-        width: cw,
-        height: ch,
-        format: screenshotFormat,
-        onFrame,
-      }));
-    } catch (err) {
-      console.error('casty: resize error:', err.message);
-    }
-  }
 }
 
 try {
   await main();
 } catch (err) {
-  // Restore stdin from raw mode (prevent CSI 14t response leak)
+  // Collect a pending frame reply, then restore stdin from raw mode (prevent reply leaks)
+  await finishFrames();
   try { process.stdin.setRawMode(false); process.stdin.pause(); } catch {}
-  console.error('casty: error:', err.message);
-  disableMouse();
-  showCursor();
-  cleanupTmp();
-  process.exit(1);
+  try { restoreDisplay?.(); } catch {}
+  diagnostic('casty: error:', err.message);
+  windowPeer?.socket.destroy();
+  process.exit(1); // 'exit' handler restores the terminal
 }

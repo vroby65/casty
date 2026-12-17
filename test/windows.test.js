@@ -1,0 +1,504 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { fork, spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { createConnection, createServer as createNetServer, Socket } from 'node:net';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { waitFor } from '../scripts/e2e/harness.mjs';
+import { CDPClient } from '../lib/cdp.js';
+import { WindowConnection, windowProtocol } from '../lib/window-session.js';
+
+const shell = process.env.CASTY_TEST_HEADLESS_SHELL;
+test('a failed target close is retried when its window leaves the shared browser', { skip: !shell, timeout: 15000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'casty-window-leave-'));
+  const source = `
+    import { CDPClient } from './lib/cdp.js';
+    let failId;
+    process.on('message', id => { failId = id; process.send('armed'); });
+    const send = CDPClient.prototype.send;
+    CDPClient.prototype.send = function(method, params, ...rest) {
+      if (method === 'Target.closeTarget' && params.targetId === failId) {
+        failId = null;
+        process.send('interrupted');
+        return Promise.reject(new Error('close interrupted'));
+      }
+      return send.call(this, method, params, ...rest);
+    };
+    await import('./lib/window-host.js');
+  `;
+  const host = spawn(process.execPath, ['--input-type=module', '-e', source], {
+    env: { ...process.env, HOME: home }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  const exit = once(host, 'exit'), peers = [];
+  t.after(async () => {
+    if (host.connected) host.disconnect();
+    for (const peer of peers) peer.socket.destroy();
+    await exit;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const [endpoint] = await once(host, 'message');
+  async function joinWindow() {
+    const socket = createConnection(endpoint);
+    await once(socket, 'connect');
+    const peer = new WindowConnection(socket);
+    peers.push(peer);
+    const { port } = await peer.request('join', { protocol: windowProtocol, zoom: 1, headlessShellPath: shell });
+    return { peer, port, id: await peer.request('create') };
+  }
+  const first = await joinWindow(), second = await joinWindow();
+  const opened = [];
+  second.peer.on('opened', event => opened.push(event.info.targetId));
+  const armed = once(host, 'message');
+  host.send(first.id); await armed;
+  const interrupted = once(host, 'message');
+  await first.peer.request('leave');
+  assert.equal((await interrupted)[0], 'interrupted');
+  let remaining;
+  for (let i = 0; i < 40; i++) {
+    const response = await fetch('http://127.0.0.1:' + second.port + '/json/list');
+    remaining = (await response.json()).map(tab => tab.id);
+    if (!remaining.includes(first.id)) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(!remaining.includes(first.id) && remaining.includes(second.id));
+  assert.ok(!opened.includes(first.id));
+  await second.peer.request('leave');
+});
+
+test('closing the last window during media startup releases the host and deferred downloads', { skip: !shell, timeout: 15000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'casty-media-start-'));
+  const data = join(home, '.casty'), browsers = join(data, 'browsers');
+  for (const n of [1, 2, 3]) mkdirSync(join(browsers, 'chrome-headless-shell-' + n), { recursive: true });
+  writeFileSync(join(browsers, '.prune-pending'), '');
+  writeFileSync(join(data, 'config.json'), JSON.stringify({ media: true }));
+  writeFileSync(join(home, 'ffmpeg'), '#!' + process.execPath + '\n' +
+    "require('node:fs').writeFileSync(process.env.HOME + '/probing', String(process.pid)); setTimeout(() => {}, 5000);", { mode: 0o755 });
+  const host = fork(new URL('../lib/window-host.js', import.meta.url), [], {
+    execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...process.env, HOME: home, PATH: home + ':' + process.env.PATH },
+  });
+  const ended = once(host, 'exit');
+  let socket;
+  t.after(async () => {
+    socket?.destroy();
+    if (host.exitCode === null && host.signalCode === null) host.kill('SIGKILL');
+    await ended;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const [endpoint] = await once(host, 'message');
+  socket = createConnection(endpoint);
+  await once(socket, 'connect');
+  host.disconnect();
+  const peer = new WindowConnection(socket);
+  const joining = peer.request('join', { protocol: windowProtocol, zoom: 1, headlessShellPath: shell }).catch(() => {});
+  await waitFor(() => existsSync(join(home, 'probing')), 8000, 'ffmpeg startup probe');
+  socket.destroy();
+  await joining;
+  await waitFor(() => host.exitCode === 0, 3500, 'host exits before the five-second probe timeout');
+  assert.throws(() => process.kill(Number(readFileSync(join(home, 'probing'))), 0), { code: 'ESRCH' });
+  assert.deepEqual(readdirSync(join(data, 'profile', '.casty-windows')), []);
+  assert.deepEqual(readdirSync(browsers).filter(n => !n.startsWith('.')).sort(), ['chrome-headless-shell-2', 'chrome-headless-shell-3']);
+  assert.equal(existsSync(join(browsers, '.prune-pending')), false);
+});
+
+test('concurrent terminal windows share storage and own their tabs until the last exit', { skip: !shell, timeout: 45000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'casty-windows-'));
+  const events = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/report') {
+      events.push(url.searchParams);
+      return res.writeHead(204).end();
+    }
+    const name = url.pathname.slice(1);
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<title>${name}</title>
+      <style>html,body{margin:0}a{display:block;height:100px}</style><a href="/same">Open</a>
+      <script>
+      const report = (key, data = {}) => fetch('/report?' + new URLSearchParams({name: document.title, key, ...data}));
+      const db = new Promise(resolve => {
+        const req = indexedDB.open('shared', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('values');
+        req.onsuccess = () => resolve(req.result);
+      });
+      onkeydown = async e => {
+        if (['g', 'j', 'k'].includes(e.key)) {
+          const a = document.querySelector('a');
+          a.href = e.key === 'g' ? '/from-dialog' : e.key === 'j' ? '/while-dialog' : '/same';
+          if (e.key === 'g') a.addEventListener('mouseup', () => { report('dialog-open'); alert('First'); report('second-dialog'); alert('Second'); }, { once: true });
+          report('armed-' + e.key);
+        }
+        if (e.key === 'o') window.open('/popup', '_blank', 'popup,width=320,height=200');
+        if (e.key === 's') {
+          document.cookie = 'signed=yes; Path=/';
+          localStorage.value = 'stored';
+          sessionStorage.value = 'left';
+          const tx = (await db).transaction('values', 'readwrite');
+          tx.objectStore('values').put('shared record', 'key');
+          tx.oncomplete = () => report('written');
+        }
+        if (e.key === 'v') {
+          const req = (await db).transaction('values').objectStore('values').get('key');
+          req.onsuccess = () => report('read', {
+            cookie: document.cookie, value: localStorage.value, record: req.result,
+            session: sessionStorage.value || '', width: innerWidth, opener: !!window.opener,
+          });
+        }
+      };
+      report('loaded');
+      </script>`);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const opened = [];
+  t.after(async () => {
+    for (const win of opened) if (win.proc.exitCode === null && win.proc.signalCode === null) win.proc.kill();
+    await Promise.all(opened.map(win => win.exit));
+    server.closeAllConnections(); server.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  function launch(name) {
+    const proc = spawn(process.execPath, ['--input-type=module', '-e',
+      "process.stdin.setRawMode = () => {}; process.argv.splice(1, 0, 'bin/casty.js'); await import('./bin/casty.js')",
+      '--', '--headless-shell', shell, name.startsWith('casty://') ? name : base + '/' + name], {
+      env: { ...process.env, HOME: home, TMUX: '', TERM_PROGRAM: 'bcon', CASTY_TRANSPORT: 'inline' },
+    });
+    const win = { proc, exit: once(proc, 'exit'), title: '', stderr: '' };
+    let tail = '';
+    proc.stdout.setEncoding('utf8').on('data', chunk => {
+      const buf = tail + chunk;
+      for (const m of buf.matchAll(/\x1b\]2;([^\x1b\x07]*)\x1b\\/g)) win.title = m[1];
+      tail = buf.slice(-100);
+    });
+    proc.stderr.on('data', data => { win.stderr += data; });
+    opened.push(win);
+    return win;
+  }
+  const key = (win, str) => win.proc.stdin.write(str);
+  async function title(win, name) {
+    try { await waitFor(() => win.title === name + ' | casty', 7000, 'window title ' + name); }
+    catch (err) {
+      throw new Error(`Expected ${name}, last title ${win.title}, exit ${win.proc.exitCode}: ${win.stderr}`, { cause: err });
+    }
+  }
+  const event = (name, key, from = 0) => waitFor(() => events.slice(from).find(e =>
+    e.get('name') === name && e.get('key') === key), 5000, key + ' in ' + name);
+
+  const left = launch('left'), right = launch('right');
+  await Promise.all([title(left, 'left'), title(right, 'right')]);
+  const profile = join(home, '.casty/profile');
+  const claims = () => readdirSync(join(profile, '.casty-running')).filter(f => f.endsWith('-active'));
+  assert.equal(claims().length, 1);
+  const chromePid = Number(claims()[0].split('-')[0]);
+  // Editing the last tab must delete a word and keep the window open.
+  key(left, '\x1bl' + base + '/edited word\x17\r');
+  await title(left, 'edited');
+  key(left, '\x1bl' + base + '/left\r');
+  await title(left, 'left');
+  key(left, 's'); await event('left', 'written');
+  key(right, 'v');
+  const read = await event('right', 'read');
+  assert.equal(read.get('cookie'), 'signed=yes'); assert.equal(read.get('value'), 'stored');
+  assert.equal(read.get('record'), 'shared record'); assert.equal(read.get('session'), '');
+
+  key(left, 'o'); await title(left, 'popup'); key(left, 'v');
+  const popup = await event('popup', 'read');
+  assert.equal(popup.get('opener'), 'true'); assert.ok(Number(popup.get('width')) > 320);
+  assert.equal(right.title, 'right | casty');
+  key(left, '\x17'); await title(left, 'left');
+
+  const click = '\x1b[<1;6;5M\x1b[<1;6;5m';
+  key(left, 'g'); key(right, 'j');
+  await Promise.all([event('left', 'armed-g'), event('right', 'armed-j')]);
+  key(left, click); await event('left', 'dialog-open');
+  key(right, click); await event('while-dialog', 'loaded');
+  key(left, '\r'); await event('left', 'second-dialog');
+  // The mouse release times out while a second dialog still owns its default action.
+  key(right, '\x1b[1;3B'); await title(right, 'while-dialog');
+  key(right, '\x1b[1;3A'); await title(right, 'right');
+  await new Promise(resolve => setTimeout(resolve, 10500));
+  key(left, '\r'); await event('from-dialog', 'loaded');
+  assert.equal(left.title, 'left | casty');
+  assert.equal(right.title, 'right | casty');
+  key(left, '\x1b[1;3B'); key(right, '\x1b[1;3B');
+  await Promise.all([title(left, 'from-dialog'), title(right, 'while-dialog')]);
+  key(left, '\x17'); key(right, '\x17');
+  await Promise.all([title(left, 'left'), title(right, 'right')]);
+  key(left, 'k'); key(right, 'k');
+  await Promise.all([event('left', 'armed-k'), event('right', 'armed-k')]);
+
+  // The two native middle clicks create identical URLs without CDP opener IDs.
+  key(left, click); key(right, click);
+  await waitFor(() => events.filter(e => e.get('name') === 'same' && e.get('key') === 'loaded').length === 2,
+    7000, 'both background links');
+  assert.equal(left.title, 'left | casty'); assert.equal(right.title, 'right | casty');
+  key(left, '\x1b[1;3B'); key(right, '\x1b[1;3B');
+  await Promise.all([title(left, 'same'), title(right, 'same')]);
+
+  key(right, '\x1b[1;3A'); await title(right, 'right');
+  const [port, wsPath] = readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n');
+  const control = new CDPClient();
+  await control.connect('ws://127.0.0.1:' + port + wsPath);
+  try {
+    await control.send('Target.createTarget', { url: base + '/external', newWindow: true });
+    await title(right, 'external');
+    assert.equal(left.title, 'same | casty');
+    key(right, '\x17'); await title(right, 'same');
+  } finally { control.close(); }
+
+  key(left, '\x11'); assert.equal((await left.exit)[0], 0, left.stderr);
+  process.kill(chromePid, 0);
+  const urls = (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).map(p => p.url);
+  assert.equal(urls.filter(u => u === base + '/same').length, 1);
+  assert.ok(!urls.includes(base + '/left'));
+  key(right, '\x17'); await title(right, 'right');
+
+  // A dropped terminal must not take the other windows or its tabs with it.
+  const third = launch('third'); await title(third, 'third'); third.proc.kill('SIGKILL'); await third.exit;
+  const offset = events.length; key(right, 'v'); await event('right', 'read', offset);
+
+  const editors = [launch('casty://bookmarks'), launch('casty://bookmarks')];
+  await Promise.all(editors.map(win => title(win, 'Bookmarks')));
+  const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  const apis = pages.filter(p => p.url.endsWith('/bookmarks')).map(p => new URL('api/bookmarks', p.url));
+  assert.equal(apis.length, 2);
+  const { version } = await (await fetch(apis[0])).json();
+  const saves = await Promise.all(apis.map((api, i) => fetch(api, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: api.origin },
+    body: JSON.stringify({ version, action: 'add', name: 'window ' + i, url: base }),
+  })));
+  assert.deepEqual(saves.map(r => r.status).sort(), [200, 409]);
+  for (const win of editors) key(win, '\x17');
+  await Promise.all(editors.map(win => win.exit));
+
+  key(right, '\x11'); assert.equal((await right.exit)[0], 0, right.stderr);
+  assert.deepEqual(claims(), []);
+  assert.throws(() => process.kill(chromePid, 0), { code: 'ESRCH' });
+
+  const exiting = launch('exiting'); await title(exiting, 'exiting');
+  key(exiting, '\x11');
+  const arriving = launch('arriving'); await title(arriving, 'arriving');
+  assert.equal((await exiting.exit)[0], 0);
+  key(arriving, 'v'); assert.equal((await event('arriving', 'read')).get('record'), 'shared record');
+  const hostDir = join(profile, '.casty-windows');
+  const endpoint = JSON.parse(readFileSync(join(hostDir, 'endpoint'), 'utf8'));
+  t.after(() => rmSync(dirname(endpoint), { recursive: true, force: true }));
+  const hostClaim = readdirSync(hostDir).find(name => name.endsWith('-active'));
+  const oldChrome = claims()[0];
+  process.kill(Number(hostClaim.split('-')[0]), 'SIGKILL');
+  const recovered = launch('recovered');
+  await title(recovered, 'recovered');
+  await arriving.exit;
+  assert.equal(claims().length, 1);
+  assert.notEqual(claims()[0], oldChrome);
+  key(recovered, 'v'); assert.equal((await event('recovered', 'read')).get('record'), 'shared record');
+  key(recovered, '\x17'); assert.equal((await recovered.exit)[0], 0);
+  assert.deepEqual(claims(), []);
+});
+
+test('foreground popup handshakes preserve early hint input and restore the terminal on quit', { skip: !shell, timeout: 15000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'casty-popup-exit-'));
+  // Hold the actual popup connection and the leave acknowledgement independently.
+  const source = `
+    import { WindowPage, WindowConnection } from './lib/window-session.js';
+    process.stdin.setRawMode = raw => process.send({ raw });
+    const connect = WindowPage.prototype.connect;
+    let first = true;
+    WindowPage.prototype.connect = async function(url) {
+      if (!first) {
+        process.stdin.once('data', () => process.send('popup input'));
+        process.send('popup waiting');
+        await new Promise(r => process.once('message', r));
+      }
+      first = false;
+      await connect.call(this, url);
+      process.send('connected');
+    };
+    const request = WindowConnection.prototype.request;
+    WindowConnection.prototype.request = async function(method, ...args) {
+      if (method === 'leave') {
+        process.send('leaving');
+        await new Promise(resolve => {
+          const listener = msg => {
+            if (msg === 'leave') { process.off('message', listener); resolve(); }
+          };
+          process.on('message', listener);
+        });
+      }
+      return request.call(this, method, ...args);
+    };
+    process.argv.splice(1, 0, 'bin/casty.js');
+    await import('./bin/casty.js');
+  `;
+  const url = 'data:text/html,' + encodeURIComponent(`<title>Ready</title><script>onkeydown = () => {
+    const popup = window.open('about:blank');
+    const button = popup.document.createElement('button');
+    button.textContent = 'Select';
+    button.onclick = () => { popup.document.title = 'Selected'; };
+    popup.document.body.append(button);
+  }</script>`);
+  const cli = spawn(process.execPath, ['--input-type=module', '-e', source, '--', '--no-mac-option', '--headless-shell', shell, url], {
+    env: { ...process.env, HOME: home, TERM_PROGRAM: 'kitty', TMUX: '' }, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+  });
+  const exit = once(cli, 'exit');
+  t.after(async () => {
+    if (cli.exitCode === null && cli.signalCode === null) cli.kill('SIGTERM');
+    await exit;
+    rmSync(home, { recursive: true, force: true });
+  });
+  let screen = '';
+  const messages = [];
+  cli.on('message', m => messages.push(m));
+  cli.stdout.setEncoding('utf8').on('data', bytes => { screen += bytes; });
+  cli.stderr.resume();
+  await waitFor(() => screen.includes('Ready | casty'), 6000, 'first tab');
+  cli.stdin.write('o');
+  await waitFor(() => messages.includes('popup waiting'), 3000, 'foreground popup is connecting');
+  cli.stdin.write('\x1bfa');
+  await waitFor(() => messages.includes('popup input'), 1000, 'hint keys received before the handshake');
+  cli.send('connect');
+  await waitFor(() => screen.includes('Selected | casty'), 3000, 'early hint selected the popup button');
+  const selectedAt = screen.length;
+  cli.stdin.write('\x17');
+  await waitFor(() => screen.slice(selectedAt).includes('Ready | casty'), 3000, 'popup closed');
+  cli.stdin.write('o');
+  await waitFor(() => messages.filter(m => m === 'popup waiting').length === 2, 3000, 'second popup is connecting');
+  cli.stdin.write('\x11');
+  await waitFor(() => messages.includes('leaving'), 1000, 'Ctrl+Q restores the terminal before the handshake');
+  const restored = messages.length;
+  cli.send('connect');
+  await waitFor(() => messages.filter(m => m === 'connected').length === 3, 2000, 'late popup connection');
+  cli.send('leave');
+  assert.equal((await exit)[0], 0);
+  assert.ok(messages.some(m => m.raw === false));
+  assert.ok(!messages.slice(restored).some(m => m.raw === true));
+});
+
+test('resize waits for the new viewport and a failed tab switch cannot replay typing', { skip: !shell, timeout: 15000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'casty-view-input-'));
+  const source = `
+    import { WindowPage, WindowConnection } from './lib/window-session.js';
+    process.stdin.setRawMode = () => {};
+    let holdResize, failActivate, holdClose, unblock;
+    process.on('message', msg => {
+      if (msg === 'resize') {
+        holdResize = true;
+        process.stdout.columns = 70;
+        process.emit('SIGWINCH');
+      } else if (msg === 'resume') unblock();
+      else if (msg.keys) {
+        failActivate ||= msg.failActivate;
+        holdClose ||= msg.holdClose;
+        process.stdin.emit('data', msg.keys);
+        setImmediate(() => process.send('read'));
+      }
+    });
+    const viewport = WindowPage.prototype.setViewport;
+    WindowPage.prototype.setViewport = async function(view) {
+      if (holdResize) {
+        process.send('resizing');
+        await new Promise(resolve => { unblock = resolve; });
+        holdResize = false;
+      }
+      return viewport.call(this, view);
+    };
+    const send = WindowPage.prototype.send;
+    WindowPage.prototype.send = async function(method, p, ...args) {
+      if (holdClose && method === 'Page.close') {
+        holdClose = false;
+        process.send('closing');
+        await new Promise(resolve => { unblock = resolve; });
+        // The new document can report readiness before the old one rejects the close.
+        this.emit('Page.domContentEventFired', {});
+        throw new Error('Not attached to an active page');
+      }
+      if (p?.expression?.includes('const CLICKABLE')) process.send(holdResize ? 'early hints' : 'hints');
+      if (method === 'Input.insertText') process.send({ text: p.text });
+      return send.call(this, method, p, ...args);
+    };
+    const request = WindowConnection.prototype.request;
+    WindowConnection.prototype.request = async function(method, ...args) {
+      if (method === 'activate' && failActivate) {
+        failActivate = false;
+        process.send('activating');
+        await new Promise(resolve => { unblock = resolve; });
+        throw new Error('activation interrupted');
+      }
+      return request.call(this, method, ...args);
+    };
+    process.argv.splice(1, 0, 'bin/casty.js');
+    await import('./bin/casty.js');
+  `;
+  const url = 'data:text/html,' + encodeURIComponent('<title>First</title><button>Hint</button><script>onbeforeunload = e => e.preventDefault(); onkeydown = e => { if (e.key === "o") window.open().document.title = "Second"; }</script>');
+  const cli = spawn(process.execPath, ['--input-type=module', '-e', source, '--', '--no-mac-option', '--headless-shell', shell, url], {
+    env: { ...process.env, HOME: home, TERM_PROGRAM: 'kitty', TMUX: '' }, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+  });
+  const exit = once(cli, 'exit');
+  t.after(async () => {
+    if (cli.exitCode === null && cli.signalCode === null) cli.kill();
+    await exit;
+    rmSync(home, { recursive: true, force: true });
+  });
+  let screen = '';
+  const messages = [];
+  cli.stdout.setEncoding('utf8').on('data', bytes => { screen += bytes; });
+  cli.stderr.resume();
+  cli.on('message', m => messages.push(m));
+  const seen = m => waitFor(() => messages.includes(m), 3000, m);
+  const displayed = s => waitFor(() => screen.includes(s), 5000, s);
+  await displayed('First | casty');
+  cli.send('resize'); await seen('resizing');
+  cli.send({ keys: '\x1bf' }); await seen('read');
+  cli.send('resume'); await seen('hints');
+  assert.ok(!messages.includes('early hints'));
+  cli.send({ keys: '\x03o' }); await displayed('Second | casty');
+  cli.send({ keys: '\x1b[1;3Aqueued', failActivate: true }); await seen('activating');
+  cli.send({ keys: '\x1b[200~private\x1b[201~' });
+  cli.send('resume'); await displayed('Tab switch failed');
+  screen = '';
+  cli.send({ keys: '\x1b[1;3A' }); await displayed('First | casty');
+  cli.send({ keys: 'fresh' });
+  await waitFor(() => messages.some(m => m.text === 'fresh'), 3000, 'new input after retry');
+  assert.deepEqual(messages.filter(m => m.text).map(m => m.text), ['fresh']);
+  screen = '';
+  cli.send({ keys: '\x17', holdClose: true }); await seen('closing');
+  cli.send({ keys: '\x1b[1;3B' }); await displayed('Second | casty');
+  cli.send('resume'); await displayed('! First');
+  assert.ok(!screen.includes('Leave this page?'), 'a late confirmation stays on its own tab');
+  cli.send({ keys: '\x1b[1;3A' }); await displayed('Leave this page?');
+});
+
+test('a window request that cannot be encoded releases its pending call', async t => {
+  const socket = new Socket();
+  t.after(() => socket.destroy());
+  const peer = new WindowConnection(socket);
+  await assert.rejects(peer.request('save', { value: 1n }, 1000, 'starting'), TypeError);
+  assert.equal(peer.pending.size, 0);
+  assert.equal(peer.listenerCount('starting'), 0);
+});
+
+test('window messages keep line separators from page text inside one line', async () => {
+  const net = createNetServer();
+  const received = new Promise(resolve => net.on('connection', socket => {
+    new WindowConnection(socket, async () => {}).on('changed', resolve);
+  }));
+  net.listen(0, '127.0.0.1');
+  await once(net, 'listening');
+  const socket = createConnection(net.address().port, '127.0.0.1');
+  await once(socket, 'connect');
+  const peer = new WindowConnection(socket, async () => {});
+  let closed = false;
+  peer.on('close', () => { closed = true; });
+  try {
+    // Reserved event names neither throw nor fake a disconnect
+    peer.write({ method: 'error', params: {} });
+    peer.write({ method: 'close' });
+    peer.write({ method: 'changed', params: { title: 'a\u20281\u2029b' } });
+    assert.deepEqual(await received, { title: 'a\u20281\u2029b' });
+    assert.equal(closed, false);
+  } finally {
+    socket.destroy();
+    net.close();
+  }
+});

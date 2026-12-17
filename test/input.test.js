@@ -1,226 +1,74 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { cellToPixel, pixelToViewport } from '../lib/input.js';
+import { cellToPixel, pixelToViewport, setImageShift } from '../lib/input.js';
 import { toURL } from '../lib/urlbar.js';
+import { HistorySwipe, WheelAxis } from '../lib/swipe.js';
+
+test('a wheel gesture keeps its main axis and drops stray off-axis reports', () => {
+  const axis = new WheelAxis();
+  // Vertical trackpad scroll with sideways reports interleaved (WezTerm, Ghostty)
+  assert.equal(axis.accept(false, 0), true);
+  assert.equal(axis.accept(true, 16), false, 'a tie keeps the axis that came first');
+  assert.equal(axis.accept(false, 32), true);
+  assert.equal(axis.accept(false, 48), true);
+  assert.equal(axis.accept(true, 64), false);
+  // A pause starts a new gesture, which may be horizontal
+  assert.equal(axis.accept(true, 400), true);
+  assert.equal(axis.accept(false, 416), false);
+  assert.equal(axis.accept(true, 432), true);
+  // Sustained movement on the other axis takes over within the gesture
+  for (let t = 448; t < 600; t += 16) axis.accept(false, t);
+  assert.equal(axis.accept(false, 600), true);
+  assert.equal(axis.accept(true, 616), false);
+  // A long scroll does not lock out a turn: recent reports decide
+  let t = 1000;
+  for (let i = 0; i < 300; i++) axis.accept(false, t += 4);
+  const turned = [0, 1, 2, 3, 4].map(() => axis.accept(true, t += 4));
+  assert.deepEqual(turned, [false, false, false, false, true]);
+});
+
+test('a horizontal gesture counts consecutive edge reports and latches through momentum', () => {
+  const swipe = new HistorySwipe();
+  function scroll(time, direction, count, atEdge = true, area = 'page') {
+    swipe.update(time, direction, area);
+    return swipe.accumulate(atEdge, count);
+  }
+  assert.equal(scroll(0, -1, 3), false);
+  assert.equal(scroll(30, -1, 2, false), false, 'the page consumed the wheel');
+  assert.equal(scroll(60, -1, 3), false);
+  assert.equal(scroll(90, 1, 2), false, 'direction change');
+  assert.equal(scroll(120, 1, 2, true, 'bar'), false, 'area change');
+  assert.equal(scroll(150, 1, 2, true, 'bar'), true);
+  swipe.navigated = true;
+  assert.equal(scroll(220, -1, 8), false, 'rebound after navigation');
+  swipe.update(600, 0, 'page');
+  assert.equal(scroll(620, -1, 8), false, 'diagonal scroll');
+  assert.equal(scroll(1000, -1, 4), true, 'new gesture');
+});
 
 test('terminal cells map to CSS coordinates before and after a font-size change', () => {
   assert.deepEqual(cellToPixel(26, 12, 10, 20, 1.25), { x: 204, y: 168 });
   assert.deepEqual(cellToPixel(26, 12, 16, 32, 2), { x: 204, y: 168 });
   assert.deepEqual(pixelToViewport(403, 354, 30, 2), { x: 201.5, y: 162 });
   assert.deepEqual(pixelToViewport(409, 354, 30, 2), { x: 204.5, y: 162 });
+  // iTerm2 draws the image 10 device px left of its text grid
+  setImageShift(10);
+  try { assert.deepEqual(cellToPixel(26, 12, 20, 44, 2.5), { x: 208, y: 184.8 }); }
+  finally { setImageShift(0); }
 });
 
 test('local addresses use HTTP while host ports and explicit schemes are preserved', () => {
   assert.equal(toURL('localhost:3000/path'), 'http://localhost:3000/path');
   assert.equal(toURL('127.0.0.1:8080'), 'http://127.0.0.1:8080');
+  assert.equal(toURL('[2001:db8::1]:8080/'), 'http://[2001:db8::1]:8080/');
+  assert.equal(toURL('日本語.jp'), 'https://日本語.jp');
+  assert.match(toURL('999.999.999.999'), /999\.999\.999\.999$/);
+  assert.ok(!toURL('999.999.999.999').startsWith('http://999'));
   assert.equal(toURL('[::1]:9000'), 'http://[::1]:9000');
   assert.equal(toURL('example.com:8080/path'), 'https://example.com:8080/path');
   assert.equal(toURL('https://example.com'), 'https://example.com');
   assert.equal(toURL('file:///tmp/page.html'), 'file:///tmp/page.html');
-});
-
-test('tab and navigation rows act on the browser without forwarding toolbar clicks', () => {
-  const source = `
-    import assert from 'node:assert/strict';
-    import { EventEmitter } from 'node:events';
-    import { setImmediate as turn } from 'node:timers/promises';
-    import { startInputHandling } from ${JSON.stringify(new URL('../lib/input.js', import.meta.url).href)};
-    import { loadKeyBindings } from ${JSON.stringify(new URL('../lib/keys.js', import.meta.url).href)};
-    import { loadConfig } from ${JSON.stringify(new URL('../lib/config.js', import.meta.url).href)};
-    let output = '';
-    process.stdout.write = value => { output += value; return true; };
-    process.stdout.columns = 80;
-    process.stdin.setRawMode = () => {};
-    let currentIndex = 0;
-    const events = new EventEmitter(), calls = [], actions = [];
-    events.send = async (method, params) => {
-      if (method === 'Page.getNavigationHistory') {
-        return { currentIndex, entries: [{ id: 10, url: 'https://example.org' }, { id: 11 }] };
-      }
-      calls.push({ method, ...params });
-      if (params?.text === 'stalled') return new Promise(() => {});
-      return {};
-    };
-    const tabs = {
-      client: () => events, select: id => actions.push(id),
-      open: () => actions.push('open'), close: id => actions.push(['close', id]),
-    };
-    loadConfig().homeUrl = 'https://home.example/';
-    const bar = startInputHandling(events, 10, 20, 1, loadKeyBindings(), () => {}, () => {}, tabs);
-    events.emit('tabsChanged', [{ id: 'first', title: 'First' }, { id: 'second', title: 'Second' }], 'first');
-    assert.ok(output.includes('\\x1b[1;1H') && output.includes('Casty — First'));
-    assert.ok(output.includes('\\x1b[2;1H') && output.includes(' * First         [x]') && output.includes('   Second        [x]'));
-    assert.ok(output.includes('\\x1b[3;1H') && output.includes('[←] [→]') && output.includes('[⌂]'));
-    const input = str => process.stdin.emit('data', Buffer.from(str));
-    const click = async (col, row) => {
-      input('\\x1b[<0;' + col + ';' + row + 'M\\x1b[<0;' + col + ';' + row + 'm');
-      await turn();
-    };
-    await click(26, 2);
-    await click(2, 2);
-    await click(43, 2);
-    assert.deepEqual(actions, ['second', 'open', ['close', 'second']]);
-    assert.deepEqual(calls, []);
-    await click(2, 3);
-    assert.deepEqual(calls, [], 'back at the start does nothing');
-    await click(6, 3);
-    currentIndex = 1;
-    await click(2, 3);
-    await click(14, 3);
-    input('\\x1b[1;3H');
-    await turn();
-    assert.deepEqual(calls, [
-      { method: 'Page.navigateToHistoryEntry', entryId: 11 },
-      { method: 'Page.navigateToHistoryEntry', entryId: 10 },
-      { method: 'Page.navigate', url: 'https://home.example/' },
-      { method: 'Page.navigate', url: 'https://home.example/' },
-    ]);
-    events.emit('Page.loadEventFired');
-    assert.ok(output.includes('[↻]'));
-    await click(10, 3);
-    assert.ok(output.includes('[×]'));
-    await click(10, 3);
-    input('\\x1b[15;2~');
-    await turn();
-    assert.deepEqual(calls.slice(-3), [
-      { method: 'Page.reload', ignoreCache: false },
-      { method: 'Page.stopLoading' },
-      { method: 'Page.reload', ignoreCache: true },
-    ]);
-    await click(79, 3);
-    assert.ok(output.includes('New tab') && output.includes('Reload without cache'));
-    await click(4, 4);
-    assert.equal(calls.length, 7, 'dismissing the menu must not click the web page');
-    input('\\x1be');
-    await turn();
-    input('\\r');
-    await turn();
-    assert.equal(actions.at(-1), 'open', 'Enter selects the first menu item');
-    await click(79, 3);
-    await click(55, 7);
-    assert.ok(output.includes('History in this tab'));
-    await click(55, 7);
-    assert.deepEqual(calls.at(-1), { method: 'Page.navigateToHistoryEntry', entryId: 10 });
-    await click(28, 3);
-    assert.equal(bar.editing, true);
-    await click(4, 4);
-    assert.equal(bar.editing, false);
-    const pointer = calls.filter(call => call.method === 'Input.dispatchMouseEvent');
-    assert.deepEqual(pointer.map(({ type, y }) => [type, y]), [['mousePressed', 10], ['mouseReleased', 10]]);
-    let quit = false;
-    process.on('SIGINT', () => { quit = true; });
-    input('stalled');
-    await turn();
-    assert.equal(calls.at(-1).text, 'stalled');
-    await click(77, 1);
-    assert.equal(quit, false);
-    await click(78, 1);
-    assert.equal(quit, true, 'the top-right close must bypass stalled browser input');
-    process.exit(0);
-  `;
-  execFileSync(process.execPath, ['--input-type=module', '-e', source], {
-    timeout: 5000, stdio: 'pipe', env: { ...process.env, TERM_PROGRAM: 'kitty', TMUX: '' },
-  });
-});
-
-test('bookmark controls and preferences persist through the browser menu', () => {
-  const home = mkdtempSync(join(tmpdir(), 'casty-preferences-test-'));
-  try {
-    mkdirSync(join(home, '.casty'));
-    writeFileSync(join(home, '.casty', 'bookmarks.json'), '{"Existing":"https://existing.example/"}');
-    writeFileSync(join(home, '.casty', 'config.json'), '{"homeUrl":"https://old.example/","audioDevice":"custom"}');
-    const source = `
-      import assert from 'node:assert/strict';
-      import { EventEmitter } from 'node:events';
-      import { setImmediate as turn } from 'node:timers/promises';
-      import { readFileSync, statSync, writeFileSync } from 'node:fs';
-      import { startInputHandling } from ${JSON.stringify(new URL('../lib/input.js', import.meta.url).href)};
-      import { loadKeyBindings } from ${JSON.stringify(new URL('../lib/keys.js', import.meta.url).href)};
-      import { loadConfig } from ${JSON.stringify(new URL('../lib/config.js', import.meta.url).href)};
-      import { loadBookmarks } from ${JSON.stringify(new URL('../lib/bookmarks.js', import.meta.url).href)};
-      let output = '';
-      process.stdout.write = value => { output += value; return true; };
-      process.stdout.columns = 80;
-      process.stdin.setRawMode = () => {};
-      const client = new EventEmitter();
-      const navigations = [];
-      client.send = async (method, params) => {
-        if (method === 'Page.navigate') navigations.push(params.url);
-        return { currentIndex: 0, entries: [] };
-      };
-      startInputHandling(client, 10, 20, 1, loadKeyBindings(), () => {}, () => {}, { client: () => client });
-      client.emit('tabsChanged', [{ id: 'tab', title: 'Saved page' }], 'tab');
-      client.emit('Page.frameNavigated', { frame: { id: 'tab', url: 'https://saved.example/' } });
-      assert.ok(output.includes('[☆]'));
-      const input = str => process.stdin.emit('data', Buffer.from(str));
-      const click = async (col, row) => {
-        input('\\x1b[<0;' + col + ';' + row + 'M\\x1b[<0;' + col + ';' + row + 'm');
-        await turn();
-      };
-      await click(75, 3);
-      assert.ok(output.includes('[★]'));
-      input('\\x04');
-      await turn();
-      assert.deepEqual(loadBookmarks(), [
-        { name: 'Existing', url: 'https://existing.example/' },
-        { name: 'Saved page', url: 'https://saved.example/' },
-      ]);
-      assert.equal(statSync(process.env.HOME + '/.casty/bookmarks.json').mode & 0o777, 0o600);
-      await click(79, 3);
-      await click(55, 9);
-      assert.ok(output.includes('[D]'));
-      await click(55, 8);
-      assert.deepEqual(navigations, ['https://saved.example/']);
-      await click(79, 3);
-      await click(55, 9);
-      await click(79, 8);
-      assert.deepEqual(navigations, ['https://saved.example/']);
-      assert.deepEqual(loadBookmarks(), [{ name: 'Existing', url: 'https://existing.example/' }]);
-      assert.ok(output.slice(-800).includes('[☆]'));
-      assert.ok(output.slice(-800).includes('Bookmarks'), 'the list stays open');
-      input('\\x1b[3~');
-      await turn();
-      assert.deepEqual(loadBookmarks(), []);
-      await click(79, 3);
-      client.emit('Page.frameNavigated', { frame: { id: 'tab', url: 'https://other.example/' } });
-      assert.ok(output.slice(-800).includes('[☆]'));
-      await click(79, 3);
-      input('\\x1b[A\\x1b[A\\r');
-      await turn();
-      assert.ok(output.includes('Preferences'));
-      await click(55, 6);
-      input('https://new.example/');
-      input('\\r');
-      await turn();
-      assert.equal(loadConfig().homeUrl, 'https://new.example/');
-      const readConfig = () => JSON.parse(readFileSync(process.env.HOME + '/.casty/config.json', 'utf8'));
-      assert.deepEqual(readConfig(), { homeUrl: 'https://new.example/', audioDevice: 'custom' });
-      await click(55, 9);
-      await click(55, 7);
-      assert.equal(readConfig().transport, 'file');
-      assert.equal(loadConfig().transport, 'auto', 'transport changes take effect on restart');
-      await click(55, 6);
-      input('invalid');
-      input('\\r');
-      await turn();
-      assert.ok(output.includes('Preference not saved'));
-      assert.equal(readConfig().homeUrl, 'https://new.example/');
-      const bookmarksPath = process.env.HOME + '/.casty/bookmarks.json';
-      writeFileSync(bookmarksPath, '{"First":"https://same.example/","Second":"https://same.example/"}');
-      await click(79, 3);
-      await click(55, 9);
-      await click(79, 7);
-      assert.deepEqual(JSON.parse(readFileSync(bookmarksPath, 'utf8')), { Second: 'https://same.example/' });
-      process.exit(0);
-    `;
-    execFileSync(process.execPath, ['--input-type=module', '-e', source], {
-      timeout: 5000, stdio: 'pipe', env: { ...process.env, HOME: home, TERM_PROGRAM: 'kitty', TMUX: '' },
-    });
-  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('hover tracking does not depend on terminal identity or tmux', () => {
@@ -294,7 +142,7 @@ test('input preserves button holds, short drags, event ordering, and address-bar
   execFileSync(process.execPath, ['--input-type=module', '-e', source], { timeout: 5000, stdio: 'pipe' });
 });
 
-test('native JavaScript dialogs can be answered while page input is blocked', () => {
+test('page dialogs can be read and answered while page input is blocked', () => {
   const source = `
     import assert from 'node:assert/strict';
     import { EventEmitter } from 'node:events';
@@ -304,17 +152,17 @@ test('native JavaScript dialogs can be answered while page input is blocked', ()
     process.stdout.write = value => { output += value; return true; };
     process.stdin.setRawMode = () => {};
     const client = new EventEmitter();
-    const answers = [], pageText = [], pointer = [];
+    const answers = [], pageText = [], mouse = [];
     let releasePress;
     client.send = async (method, params) => {
       if (method === 'Page.getNavigationHistory') return { entries: [], currentIndex: 0 };
       if (method === 'Input.dispatchMouseEvent') {
-        pointer.push(params);
+        mouse.push(params);
         if (params.type === 'mousePressed') await new Promise(resolve => { releasePress = resolve; });
       }
       if (method === 'Input.insertText') pageText.push(params.text);
       if (method === 'Page.handleJavaScriptDialog') {
-        answers.push(params);
+        answers.push(params.accept);
         client.emit('Page.javascriptDialogClosed');
         releasePress();
       }
@@ -323,65 +171,72 @@ test('native JavaScript dialogs can be answered while page input is blocked', ()
     const bar = startInputHandling(client, 10, 20, 1, {}, () => {}, () => {});
     bar.setUrl('https://example.com/');
     const input = str => process.stdin.emit('data', Buffer.from(str));
-    const release = '\\x1b[<0;12;1m';
-    const open = async (type, message, defaultPrompt = '', earlyRelease = false) => {
+    for (const [key, accept] of [['\\x1b', false], ['\\r', true]]) {
       releasePress = undefined;
-      input('\\x1b[<0;10;5M' + (earlyRelease ? release : ''));
+      mouse.length = 0;
+      const up = '\\x1b[<0;12;6m';
+      // One release is already queued, the other arrives while the dialog is visible.
+      input('\\x1b[<0;10;5M' + (accept ? '' : up));
       await turn();
       assert.equal(typeof releasePress, 'function');
+      if (accept) releasePress(); // Also cover dialogs with no blocked CDP command.
       output = '';
-      client.emit('Page.javascriptDialogOpening', { type, message, defaultPrompt });
-    };
-    for (const [key, accept] of [['\\x1b', false], ['\\r', true]]) {
-      pointer.length = 0;
-      await open('confirm', 'Continue?\\n\\tCheck this \\x1b[2J', '', !accept);
-      if (accept) input(release);
-      // No new press or unpaired/duplicate release leaks through the dialog.
-      input('\\x1b[<2;4;3M\\x1b[<2;4;3m' + release);
-      assert.deepEqual(pointer.map(e => e.type), ['mousePressed']);
-      assert.match(output, /\\[Enter\\] OK  \\[Esc\\] Cancel  Continue\\? Check this/);
+      client.emit('Page.javascriptDialogOpening', {
+        type: 'confirm', message: 'Continue?\\n\\tCheck this \\x1b[2J',
+      });
+      assert.match(output, /\\[Enter\\] \\[Esc\\]  Continue\\? Check this/);
       assert.ok(!output.includes('\\x1b[2J'), 'terminal escape must be stripped');
+      if (accept) input(up);
+      input('\\x1b[<2;4;3M\\x1b[<2;4;3m\\x1b[<0;4;3M\\x1b[<0;4;3m');
+      await turn();
+      assert.deepEqual(mouse.map(e => e.type), ['mousePressed']);
       input('ignored');
       input(key);
       await delay(80);
-      assert.deepEqual(answers.at(-1), { accept });
-      assert.deepEqual(pointer.map(e => [e.type, e.button, e.buttons]), [
+      assert.equal(answers.at(-1), accept);
+      assert.deepEqual(mouse.map(e => [e.type, e.button, e.buttons]), [
         ['mousePressed', 'left', 1], ['mouseReleased', 'left', 0],
       ]);
-      assert.ok(pointer[1].x > pointer[0].x);
+      assert.ok(mouse[1].x > mouse[0].x && mouse[1].y > mouse[0].y);
       assert.match(output, /https:\\/\\/example\\.com\\//);
     }
-    pointer.length = 0;
-    await open('alert', 'One message');
-    assert.match(output, /\\[Enter\\/Esc\\] OK.*One message/);
-    input(release + '\\r');
-    await turn();
-    assert.deepEqual(answers.at(-1), { accept: true });
-
-    pointer.length = 0;
-    await open('prompt', 'Your value?', '  あbc  ');
-    input(release);
-    assert.match(output, /Your value\\?/);
-    assert.ok(output.includes('  あbc  '));
-    input('\\x1b[C');
-    input('X');
-    input('\\r');
-    await turn();
-    assert.deepEqual(answers.at(-1), { accept: true, promptText: '  あbc  X' });
-    assert.equal(bar.editing, false);
-    assert.deepEqual(pointer.map(e => e.type), ['mousePressed', 'mouseReleased']);
-    await open('prompt', 'Your value?', '\\x1b[2Jinitial');
-    assert.ok(!output.includes('\\x1b[2J'), 'terminal controls in the default must be stripped from display');
-    input(release + '\\x15');
-    input('\\r');
-    await turn();
-    assert.deepEqual(answers.at(-1), { accept: true, promptText: '' });
-    await open('prompt', 'Your value?', 'abc');
-    input(release + 'discard this');
-    input('\\x1b');
-    await delay(80);
-    assert.deepEqual(answers.at(-1), { accept: false });
-    assert.equal(answers.length, 6);
+    assert.deepEqual(answers, [false, true]);
+    for (const key of ['\\r', '\\x1b']) {
+      input('\\x1b[<0;10;5M');
+      await turn();
+      output = '';
+      client.emit('Page.javascriptDialogOpening', { type: 'alert', message: 'はじめ' + '本文'.repeat(40) + 'おわり' });
+      assert.match(output, /\\[Enter\\/Esc\\]  1\\/\\d+ → +はじめ/);
+      assert.ok(!output.includes('おわり'));
+      input('\\x1b[<0;5;1M\\x1b[<0;5;1m');
+      output = '';
+      input('\\x1b[C');
+      assert.match(output, /\\[Enter\\/Esc\\]/);
+      assert.ok(!output.includes('はじめ'));
+      output = '';
+      input('\\x1b[4~');
+      assert.match(output, /おわり/);
+      input(key);
+      await delay(80);
+      assert.match(output, /https:\\/\\/example\\.com\\//);
+    }
+    assert.deepEqual(answers, [false, true, true, true]);
+    const report = (col, edge, button = 0) => '\\x1b[<' + button + ';' + col + ';1' + edge;
+    for (const [type, col, accept] of [['alert', 5, true], ['confirm', 3, true], ['confirm', 10, false]]) {
+      mouse.length = 0;
+      const before = answers.length;
+      input('\\x1b[<0;10;5M');
+      await turn();
+      client.emit('Page.javascriptDialogOpening', { type, message: 'Continue?' });
+      input(report(col, 'm')); // Release the opening page press over the label.
+      input(report(col, 'M', 2) + report(col, 'm', 2));
+      input(report(col, 'M') + report(40, 'm')); // Drag off the button.
+      assert.equal(answers.length, before);
+      input(report(col, 'M') + report(col, 'm'));
+      await turn();
+      assert.deepEqual(answers.slice(before), [accept]);
+      assert.deepEqual(mouse.map(e => e.type), ['mousePressed', 'mouseReleased']);
+    }
     assert.deepEqual(pageText, []);
     input('allowed');
     await turn();
@@ -807,3 +662,286 @@ for (const terminal of ['ghostty', 'kitty']) {
     });
   });
 }
+
+test('address bar recognizes LAN hosts and keeps prose as a search', () => {
+  assert.equal(toURL('192.168.1.1:8080'), 'http://192.168.1.1:8080');
+  assert.equal(toURL('10.0.0.5'), 'http://10.0.0.5');
+  assert.equal(toURL('nas:5000/admin'), 'http://nas:5000/admin');
+  assert.equal(toURL('about:blank'), 'about:blank');
+  assert.equal(toURL('file:///tmp/My Docs/a.html'), 'file:///tmp/My Docs/a.html');
+  assert.match(toURL('note: something'), /^https:\/\/www\.google\.com\/search\?q=note%3A/);
+});
+
+test('keys, clipboard replies, Ctrl+C, and wheel bursts are routed correctly', () => {
+  const source = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    import { setImmediate as turn } from 'node:timers/promises';
+    import { startInputHandling } from ${JSON.stringify(new URL('../lib/input.js', import.meta.url).href)};
+    process.stdout.write = () => true;
+    process.stdin.setRawMode = () => {};
+    let quits = 0;
+    process.on('SIGINT', () => quits++);
+    const client = new EventEmitter(), events = [];
+    let releaseWheel;
+    client.send = async (method, params) => {
+      if (method === 'Page.getNavigationHistory') return { entries: [], currentIndex: 0 };
+      events.push({ method, ...params });
+      if (params.type === 'mouseWheel' && !releaseWheel) await new Promise(r => releaseWheel = r);
+      return {};
+    };
+    const bindings = { 'alt+l': 'url_bar', 'ctrl+v': 'paste', 'alt+c': 'copy', 'ctrl+q': 'quit', 'ctrl+c': 'quit' };
+    const bar = startInputHandling(client, 10, 20, 1, bindings, () => {}, () => {});
+    const input = str => process.stdin.emit('data', Buffer.from(str));
+    // Typed text: inserted, or a key press carrying text (printable ASCII)
+    const texts = () => events.filter(e => e.method === 'Input.insertText' || e.type === 'char').map(e => e.text);
+    const settle = async () => { for (let i = 0; i < 5; i++) await turn(); };
+
+    // A lone Alt+] is a key, and input after it is not swallowed
+    input('\\x1b]');
+    await new Promise(r => setTimeout(r, 80));
+    input('a');
+    await settle();
+    assert.deepEqual(texts(), ['a']);
+    assert.ok(events.some(e => e.type === 'rawKeyDown' && e.key === 'a' && e.code === 'KeyA'), 'ASCII is a real key press');
+    assert.ok(events.some(e => e.type === 'rawKeyDown' && e.key === ']' && e.modifiers === 1));
+
+    // Option-layer characters that are not bound are typed as text
+    input('ß');
+    await settle();
+    assert.equal(texts().at(-1), 'ß');
+
+    // A clipboard reply split across chunks is pasted once, never typed as base64
+    input('\\x16');
+    await settle();
+    input('\\x1b]52');
+    await new Promise(r => setTimeout(r, 90));
+    input(';c;aGVsbG8gd29y');
+    await settle();
+    input('bGQ=\\x07');
+    await settle();
+    assert.equal(texts().at(-1), 'hello world');
+    assert.ok(!texts().some(t => t.includes('aGVs') || t.includes('bGQ')));
+
+    const beforeLate = texts().length;
+    input('\\x1b]52;c;YW');
+    input('Jj\\x07');
+    await settle();
+    assert.equal(texts().length, beforeLate, 'a split unsolicited or late reply is terminal traffic');
+
+    input('\\x16');
+    await settle();
+    input('\\x1b]52;c;YW');
+    await new Promise(r => setTimeout(r, 1100));
+    input('typing');
+    await new Promise(r => setTimeout(r, 90));
+    await settle();
+    assert.equal(texts().slice(beforeLate).join(''), 'typing');
+
+    const beforeTail = texts().length;
+    input('\\x16');
+    await settle();
+    input('\\x1b]52;c;YW');
+    await new Promise(r => setTimeout(r, 1100));
+    input('J');
+    input('j\\x1b');
+    input('\\\\ok');
+    await settle();
+    assert.equal(texts().slice(beforeTail).join(''), 'ok');
+
+    client.emit('Page.javascriptDialogOpening', { type: 'prompt', message: 'Value?', defaultPrompt: '' });
+    input('\\x16\\x16');
+    await settle();
+    input('\\x1b]52;c;YQ==\\x07');
+    await settle();
+    assert.equal(bar.text, 'a');
+    input('\\x1b]52;;Yg==\\x07');
+    await settle();
+    assert.equal(bar.text, 'ab');
+    client.emit('Page.javascriptDialogClosed', {});
+
+    // Ctrl+C cancels the address bar instead of quitting
+    input('\\x1bl');
+    await settle();
+    assert.equal(bar.editing, true);
+    input('\\x03');
+    await settle();
+    assert.equal(bar.editing, false);
+    assert.equal(quits, 0);
+
+    // Same-direction wheel reports merge, bounded so a stall cannot cause a huge jump
+    input('\\x1b[<65;5;5M');
+    await settle();
+    for (let i = 0; i < 6; i++) input('\\x1b[<65;5;5M');
+    releaseWheel();
+    await settle();
+    const wheels = events.filter(e => e.type === 'mouseWheel').map(e => e.deltaY);
+    assert.deepEqual(wheels, [100, 300]);
+
+    // A terminal reply (DA1) split across chunks is never typed
+    const before = texts().length;
+    input('\\x1b[?62');
+    input(';22c');
+    await settle();
+    assert.equal(texts().length, before);
+    // Split right after ESC [: that part is taken for a key, the rest is not typed
+    input('\\x1b[');
+    await new Promise(r => setTimeout(r, 80));
+    input('?62;22c');
+    await settle();
+    assert.equal(texts().length, before);
+
+    // A late Kitty graphics reply (file transfer probe) is never typed
+    input('\\x1b_Gi=510551;OK\\x1b\\\\');
+    await settle();
+    input('\\x1b_Gi=510551;O');
+    input('K\\x1b');
+    input('\\\\');
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(texts().length, before);
+
+    input('\\x1b_');
+    input('Gi=510551;OK\\x1b\\\\');
+    await settle();
+    assert.equal(texts().length, before);
+    for (const [seq, code, modifiers] of [
+      ['\\x1b1', 'Digit1', 1], ['\\x1b.', 'Period', 1], ['\\x1bOA', 'ArrowUp', 0],
+      ['\\x1b[1;9C', 'ArrowRight', 4], ['\\x00', 'Space', 2], ['\\x1c', 'Backslash', 2],
+    ]) {
+      input(seq); await settle();
+      const key = events.filter(e => e.type === 'rawKeyDown').at(-1);
+      assert.equal(key.code, code);
+      assert.equal(key.modifiers, modifiers);
+    }
+
+    input('\\x1bl'); await settle();
+    input('\\x16'); await settle();
+    input('\\x1b'); await new Promise(r => setTimeout(r, 150));
+    assert.equal(bar.editing, false, 'Escape cancels an unanswered clipboard read');
+    input('\\x16'); await settle();
+    input('\\x1b]52;c;b2xk\\x07'); await settle();
+    assert.notEqual(texts().at(-1), 'old', 'a late reply belongs to the canceled query');
+    input('\\x1b]52;c;bmV3\\x07'); await settle();
+    assert.equal(texts().at(-1), 'new');
+
+    // Escape must also cancel a new read queued behind a canceled wire query.
+    for (let i = 0; i < 2; i++) {
+      input('\\x1bl'); await settle();
+      input('\\x16'); await settle();
+      input('\\x1b'); await new Promise(r => setTimeout(r, 100));
+      assert.equal(bar.editing, false);
+    }
+    const lastText = texts().length;
+    input(']'); input('52;c;dGVzdA==\\x07');
+    input('\\x1b_'); await new Promise(r => setTimeout(r, 90));
+    input('Gi=12;'); await new Promise(r => setTimeout(r, 90));
+    input('OK\\x1b'); input('\\\\');
+    await settle();
+    assert.equal(texts().length, lastText, 'late reply tails never enter the page');
+    input('typed'); await settle();
+    assert.equal(texts().at(-1), 'typed');
+
+    input('\\x1b[20'); input('0~one\\r\\ntwo\\x11\\x1b[20'); input('1~');
+    await settle();
+    assert.equal(texts().at(-1), 'one\\r\\ntwo\\x11');
+    assert.equal(quits, 0);
+
+    input('\\x1b[<0;3;4M'); await settle();
+    input('\\x1bl'); await settle();
+    input('\\x1b[<0;3;4m'); await settle();
+    assert.equal(bar.editing, true);
+    assert.equal(events.filter(e => e.method === 'Input.dispatchMouseEvent').at(-1).type, 'mouseReleased');
+    input('\\x03');
+    client.emit('Page.javascriptDialogOpening', { type: 'confirm', message: 'Continue?' });
+    input('\\x03'); await settle();
+    assert.equal(events.filter(e => e.method === 'Page.handleJavaScriptDialog').at(-1).accept, false);
+    assert.equal(quits, 0);
+    client.emit('Page.javascriptDialogClosed');
+
+    // Ctrl+C outside the address bar still quits.
+    input('\\x03');
+    assert.equal(quits, 1);
+    process.exit(0);
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', source], { timeout: 5000, stdio: 'pipe' });
+});
+
+test('split paste markers retain their destination and stalled pastes release the keyboard', () => {
+  const source = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    import { setImmediate as settle, setTimeout as wait } from 'node:timers/promises';
+    import { startInputHandling } from ${JSON.stringify(new URL('../lib/input.js', import.meta.url).href)};
+    process.stdout.write = () => true;
+    process.stdin.setRawMode = () => {};
+    let quits = 0;
+    process.on('SIGINT', () => quits++);
+    const client = new EventEmitter(), text = [];
+    client.send = async (method, params) => {
+      if (method === 'Page.getNavigationHistory') return { entries: [], currentIndex: 0 };
+      if (method === 'Input.insertText' || params?.type === 'char') text.push(params.text);
+      return {};
+    };
+    const bar = startInputHandling(client, 10, 20, 1, { 'alt+l': 'url_bar', 'ctrl+q': 'quit' }, () => {}, () => {});
+    const input = str => process.stdin.emit('data', str);
+
+    input('\\x1bl\\x1b[20'); await wait(90);
+    input('0~hello\\x1b[201~'); await settle();
+    assert.equal(bar.text, 'hello');
+
+    input('\\x1b'); await wait(90);
+    assert.equal(bar.editing, false);
+    input('[20'); await wait(90);
+    input('0~discard\\x1b[201~'); await settle();
+    assert.deepEqual(text, []);
+
+    input('\\x1b[20');
+    client.emit('Page.javascriptDialogOpening', { type: 'prompt', message: 'Name?', defaultPrompt: 'Guest' });
+    input('0~other context\\x1b[201~'); await settle();
+    assert.equal(bar.text, 'Guest');
+    client.emit('Page.javascriptDialogClosed');
+
+    // A navigation or a tab switch invalidates the document that began a paste.
+    input('\\x1b[200~old');
+    client.emit('Page.frameNavigated', { frame: { id: 'frame', url: 'https://example.test/next' } });
+    input(' page\\x1b[201~');
+    input('\\x1b[200~old'); bar.setActive(false); bar.setActive(true); input(' tab\\x1b[201~');
+    await settle();
+    assert.deepEqual(text, []);
+
+    // Recover from a missing paste terminator without submitting its contents.
+    const clock = Date.now;
+    let now = clock();
+    Date.now = () => now;
+    input('\\x1bl'); await settle();
+    input('\\x1b[200~unfinished'); now += 1500;
+    input('\\x1b'); await wait(90);
+    assert.equal(bar.editing, false);
+    input('\\x1b[200~discard'); now += 1500;
+    input('\\x1b[20'); input('0~replacement\\x1b[201~'); await settle();
+    assert.equal(text.at(-1), 'replacement');
+    input('\\x1b[200~slow'); now += 1500;
+    input('\\x1b'); input('[201~'); await settle();
+    assert.equal(text.at(-1), 'slow');
+    Date.now = clock;
+
+    // Ctrl+Q is literal during a paste, and can quit after the stream stalls.
+    input('\\x1b[200~unfinished');
+    Date.now = () => clock() + 1500;
+    input('\\x11');
+    Date.now = clock;
+    assert.equal(quits, 1);
+    process.exit(0);
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', source], { timeout: 4000, stdio: 'pipe' });
+});
+
+test('key names normalize; an unknown modifier never binds the plain key', async () => {
+  const { normalizeKeyName } = await import('../lib/keys.js');
+  assert.equal(normalizeKeyName('Shift+Ctrl+R'), 'ctrl+shift+r');
+  assert.equal(normalizeKeyName('alt+left'), 'alt+left');
+  assert.equal(normalizeKeyName('alt++'), 'alt+shift++');
+  assert.equal(normalizeKeyName('ctrl+'), null);
+  assert.equal(normalizeKeyName('cmd+left'), null);
+  assert.equal(normalizeKeyName('super+left'), null);
+});

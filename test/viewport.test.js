@@ -26,7 +26,7 @@ test('viewport updates set capture scale and visible size before pointer input',
   await turn();
   assert.equal(commands.length, 1);
   assert.deepEqual(commands[0].params, {
-    width: 800, height: 600, deviceScaleFactor: 0.75, mobile: false, scale: 0.6, dontSetVisibleSize: true,
+    width: 800, height: 600, deviceScaleFactor: 0.75, mobile: false, scale: 0.6, dontSetVisibleSize: true, screenWidth: 800, screenHeight: 600,
   });
   reply(commands[0]);
   await turn();
@@ -97,4 +97,27 @@ test('navigation without an active screenshot does not overwrite a pending resiz
   assert.deepEqual(commands[4].params, { type: 'mouseMoved', x: 160, y: 160 });
   reply(commands[4]);
   await pointer;
+});
+
+test('a resize queued behind an interrupted capture wins after successive navigations', async t => {
+  const { client, commands, reply } = connection(t);
+  const initial = client.setViewport({ width: 800, height: 600, zoom: 1 });
+  await turn(); reply(commands[0]);
+  await turn(); reply(commands[1]);
+  await initial;
+  const capture = assert.rejects(client.send('Page.captureScreenshot'), /Navigation interrupted/);
+  await turn();
+  const resize = client.setViewport({ width: 500, height: 400, zoom: 2, nativeScale: 1 });
+  client._interruptCaptures();
+  client._interruptCaptures();
+  await capture;
+  for (const expected of ['Emulation.setDeviceMetricsOverride', 'Emulation.setVisibleSize',
+    'Emulation.setDeviceMetricsOverride', 'Emulation.setVisibleSize']) {
+    const command = commands.at(-1);
+    assert.equal(command.method, expected);
+    reply(command);
+    await turn();
+  }
+  await resize;
+  assert.deepEqual(commands.at(-1).params, { width: 1000, height: 800 });
 });

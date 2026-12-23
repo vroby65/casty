@@ -114,7 +114,7 @@ addEventListener('pageshow', () => mark({ e: 'show' }));
 new MutationObserver(() => {
   const c = document.getElementById('__casty_hints');
   if (!c) return mark({ e: 'hints', on: false });
-  const labels = [...c.children].map((s, i) => ({ label: s.dataset.label, id: document.querySelector('[data-casty-hint-id="' + i + '"]')?.id }));
+  const labels = [...c.children].map((s, i) => ({ label: s.dataset.label, id: c.targets[i].id }));
   const visible = [...document.querySelectorAll('a')].filter(a => { const r = a.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; }).length;
   mark({ e: 'hints', on: true, labels, visible });
 }).observe(document.documentElement, { childList: true });
@@ -160,7 +160,7 @@ const markAfter = (t0, pred, ms = 4000, what = 'mark') =>
   waitFor(() => marks.find(m => m.t >= t0 - 5 && pred(m)), ms, what);
 
 // ---- Locating things on screen ----
-// The title row (background 236 = #303030) gives the grid origin and
+// The address bar row (background 236 = #303030) gives the grid origin and
 // the capture's scale; the rest of the grid follows from cols/rows.
 function geometry(s) {
   const tr = s.trace();
@@ -184,7 +184,7 @@ function findGrid(img, geo) {
       return { ox: best[0], oy: y, cw, ch: geo.cellH * scale, scale, width: cw * geo.cols };
     }
   }
-  throw new Error('title row not found in capture');
+  throw new Error('address bar not found in capture');
 }
 // Each palette colour's largest run of consecutive rows inside the page area
 // (a stray line elsewhere, e.g. the stream frame's extra bottom row, does not
@@ -194,7 +194,7 @@ function findBlobs(img, grid, geo) {
   const names = Object.keys(PALETTE), cols = Object.values(PALETTE);
   // Images need not start at the grid: iTerm2 draws them from the window edge,
   // ignoring its side margin (casty compensates), so scan the whole row
-  const y0 = Math.ceil(grid.oy + 3 * grid.ch), y1 = Math.floor(grid.oy + geo.rows * grid.ch), x1 = img.width;
+  const y0 = Math.ceil(grid.oy + grid.ch), y1 = Math.floor(grid.oy + geo.rows * grid.ch), x1 = img.width;
   for (let y = y0; y < y1; y++) for (let x = 0; x < x1; x++) {
     const p = img.px(x, y);
     if (Math.max(...p) - Math.min(...p) < 80) continue;
@@ -416,7 +416,7 @@ try {
     const m = await markAfter(t0, m => m.e === 'sel', 3000, 'selection');
     await sleep(300);
     const text = await screenText(s);
-    if (text && text[2].startsWith(' > ')) throw new Error('address bar opened');
+    if (text && text[0].startsWith(' > ')) throw new Error('address bar opened');
     // A click elsewhere must not keep dragging
     return { selected: m.text };
   });
@@ -552,7 +552,7 @@ try {
     await sleep(600);
     if (marks.some(m => m.t >= t0 && ['show', 'search', 'other'].includes(m.e))) throw new Error('navigated');
     const text = await screenText(s);
-    if (text && !text[2].includes('Bookmark not found')) throw new Error(`line 3: ${text[2]}`);
+    if (text && !text[0].includes('Bookmark not found')) throw new Error(`line 1: ${text[0]}`);
     return {};
   });
   await check('address bar: long URL', async () => {
@@ -562,7 +562,7 @@ try {
     if (m.len !== url.length) throw new Error(`loaded ${m.len} chars, typed ${url.length}`);
     await sleep(500);
     const text = await screenText(s);
-    if (text && text[3].trim()) throw new Error(`row 4 has text: ${text[3].slice(0, 60)}`);
+    if (text && text[1].trim()) throw new Error(`row 2 has text: ${text[1].slice(0, 60)}`);
     return {};
   });
   await check('address bar: Esc keeps the page', async () => {
@@ -571,7 +571,7 @@ try {
     s.input('should not go'); await sleep(100); s.input('\x1b'); await sleep(600);
     if (marks.some(m => m.t >= t0 && ['show', 'search', 'other'].includes(m.e))) throw new Error('navigated');
     const text = await screenText(s);
-    if (text && !text[2].includes('/long/xxx')) throw new Error(`line 3: ${text[2].slice(0, 60)}`);
+    if (text && !text[0].includes('/long/xxx')) throw new Error(`line 1: ${text[0].slice(0, 60)}`);
     return {};
   });
   await check('address bar: edit keys', async () => {
@@ -592,10 +592,10 @@ try {
   });
   await check('address bar: click opens, click places cursor', async () => {
     const { geo, grid } = await look(s, 'bar-click');
-    click(s, reportAt(s, grid, geo, grid.ox + grid.cw * 20, grid.oy + grid.ch * 2.5)); await sleep(250);
+    click(s, reportAt(s, grid, geo, grid.ox + grid.cw * 10, grid.oy + grid.ch / 2)); await sleep(250);
     s.input('abcdef'); await sleep(80);
     // Column of the "c" (prefix " > " is 3 columns): col 6
-    click(s, reportAt(s, grid, geo, grid.ox + grid.cw * 5.5, grid.oy + grid.ch * 2.5)); await sleep(80);
+    click(s, reportAt(s, grid, geo, grid.ox + grid.cw * 5.5, grid.oy + grid.ch / 2)); await sleep(80);
     s.input('X'); await sleep(50);
     const t0 = Date.now();
     s.input('\r');
@@ -616,17 +616,17 @@ try {
     if (m.q !== 'pasted query') throw new Error(`searched ${JSON.stringify(m.q)}`);
     return {};
   });
-  await check('address bar: wide characters and emoji stay on line 3', async () => {
+  await check('address bar: wide characters and emoji stay on line 1', async () => {
     s.input(OPT.l); await sleep(200);
     s.input('🎉✅ 絵文字 ' + 'テスト'.repeat(30)); await sleep(300);
     const text = await screenText(s);
     s.input('\x1b'); await sleep(300);
-    if (text && text[3].trim()) throw new Error(`row 4 has text: ${text[3].slice(0, 40)}`);
+    if (text && text[1].trim()) throw new Error(`row 2 has text: ${text[1].slice(0, 40)}`);
     s.input(OPT.l); await sleep(200);
     s.input('🎉✅🚀 abc'); await sleep(300);
     if (terminal === 'kitty') {
       // " > " + 3 wide emoji + " abc": the cursor goes to column 14
-      const col = +(await s.kitty('get-text', '--add-cursor')).match(/\x1b\[3;(\d+)H/)?.[1];
+      const col = +(await s.kitty('get-text', '--add-cursor')).match(/\x1b\[1;(\d+)H/)?.[1];
       if (col !== 14) throw new Error(`cursor at column ${col}, expected 14`);
     }
     s.input('\x15🎉 party'); await sleep(50);
@@ -634,7 +634,7 @@ try {
     s.input('\r');
     const m = await markAfter(t0, m => m.e === 'search', 5000, 'search page');
     if (m.q !== '🎉 party') throw new Error(`searched ${JSON.stringify(m.q)}`);
-    return { address: text?.[2].slice(0, 30) };
+    return { line1: text?.[0].slice(0, 30) };
   });
   await check('address bar: resize while editing', async () => {
     s.input(OPT.l); await sleep(200);
@@ -651,7 +651,7 @@ try {
     s.input('\r');
     const m = await markAfter(t0, m => m.e === 'search', 5000, 'search page');
     s.resize(); await sleep(1500);
-    if (text && !text[2].startsWith(' > resize test')) throw new Error(`line 3 after resize: ${text[2]}`);
+    if (text && !text[0].startsWith(' > resize test')) throw new Error(`line 1 after resize: ${text[0]}`);
     if (m.q !== 'resize test') throw new Error(`searched ${JSON.stringify(m.q)}`);
     return {};
   });
@@ -666,12 +666,12 @@ try {
     const t0 = Date.now();
     s.input('\r');
     const m = await markAfter(t0, m => m.e === 'search', 5000, 'search page');
-    if (text && !text[2].startsWith(' > stream')) throw new Error(`line 3: ${text[2]}`);
+    if (text && !text[0].startsWith(' > stream')) throw new Error(`line 1: ${text[0]}`);
     if (m.q !== 'stream') throw new Error(`searched ${JSON.stringify(m.q)}`);
     return { framesWhileEditing: s.frames() - before };
   });
 
-  await check('tabs: browser targets, background links, dialogs and tab row', async () => {
+  await check('tabs: browser targets, background links, dialogs and bottom row', async () => {
     await navigateBar(s, base + '/tab-root');
     const click = (button, x, y) => s.input(s.mouse(button, x, y) + s.mouse(button, x, y, true));
     async function focused(path) {
@@ -686,10 +686,10 @@ try {
     // A normal target=_blank click selects the new target.
     click(0, .3, .42);
     const child = await focused('/tab-child');
-    if (child.height !== full) throw new Error('The tab row changed the viewport height');
+    if (!(child.height < full)) throw new Error('Missing bottom tab row');
     const text = await screenText(s);
-    if (text && !text[2].includes('/tab-child')) throw new Error('Wrong active address: ' + text[2]);
-    await s.screenshot('tabs');
+    if (text && !text[0].includes('/tab-child')) throw new Error('Wrong active address: ' + text[0]);
+    await s.screenshot('bottom-tabs');
 
     const start = marks.length;
     s.input('d');
@@ -697,7 +697,7 @@ try {
     s.input('\x1b');
     await waitFor(() => marks.slice(start).some(m => m.e === 'tab-dialog' && !m.answer), 4000, 'cancel confirmation');
     s.input('\x17');
-    if ((await focused('/tab-root')).height !== full) throw new Error('Closing a tab changed the viewport height');
+    if ((await focused('/tab-root')).height !== full) throw new Error('Tab row did not collapse');
 
     for (const button of [16, 1]) {
       const opened = marks.length;
@@ -713,9 +713,8 @@ try {
     await focused('/tab-popup');
     s.input('x');
     await focused('/tab-root');
-    const newTab = Date.now();
     s.input('\x14');
-    await markAfter(newTab, m => m.e === 'show' && m.path === '/t', 4000, 'new tab opened');
+    await waitFor(() => s.trace().findLast(e => e.event === 'viewport').height < full, 4000, 'new tab opened');
     s.input('\x17');
     await focused('/tab-root');
     return {};
@@ -728,8 +727,7 @@ try {
     }
     const bar = (button, col, end = 'M') => {
       const x = s.info.mouse === 'pixels' ? (col - 1) * s.info.cellW + 1 : col;
-      const y = s.info.mouse === 'pixels' ? 2 * s.info.cellH + 1 : 3;
-      return `\x1b[<${button};${x};${y}${end}`;
+      return `\x1b[<${button};${x};1${end}`;
     };
     const side = button => s.mouse(button, .5, .5) + s.mouse(button, .5, .5, true);
     const menu = col => bar(2, 3) + bar(2, 3, 'm') + bar(0, col) + bar(0, col, 'm');

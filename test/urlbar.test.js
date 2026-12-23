@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { UrlBar, charWidth, textWidth, padEndByWidth } from '../lib/urlbar.js';
+import { AddressHistory, UrlBar, charWidth, textWidth, padEndByWidth, toURL } from '../lib/urlbar.js';
 
 const LONG_URL = 'https://example.com/abcdefghijklmnopqrstuvwxyz0123456789';
 
@@ -22,8 +22,9 @@ function withBar(cols, url, run) {
   };
   try {
     bar.currentUrl = url;
-    const initial = draw(() => bar.startEditing());
-    run({ bar, draw, initial });
+    let done;
+    const initial = draw(() => { done = bar.startEditing(); });
+    run({ bar, draw, initial, done });
   } finally {
     bar.cancelEditing();
     process.stdout.write = originalWrite;
@@ -31,6 +32,23 @@ function withBar(cols, url, run) {
     else process.stdout.columns = originalColumns;
   }
 }
+
+test('page search appends to the query, reports each change and recalls the last search', async () => {
+  await new Promise(resolve => withBar(40, LONG_URL, ({ bar, draw }) => {
+    const runs = [];
+    const done = bar.startSearch((text, step) => runs.push([text, step]));
+    for (const key of ['a', 'b', '\x1b[D', '\x7f', '\x13', '\x12']) bar.handleInput(key);
+    assert.deepEqual(runs, [['a', 0], ['ab', 0], ['a', 0], ['a', 1], ['a', -1]]);
+    assert.equal(draw(() => bar.setSearchFailed(true)).text.trimEnd(), ' Failing I-search: a');
+    bar.handleInput('\r');
+    assert.equal(bar.editing, false);
+    const canceled = bar.startSearch((text, step) => runs.push([text, step]));
+    bar.handleInput('\x13');
+    assert.deepEqual(runs.at(-1), ['a', 1]);
+    bar.handleInput('\x07');
+    Promise.all([done, canceled]).then(results => { assert.deepEqual(results, [false, true]); resolve(); });
+  }));
+});
 
 test('address menu hit targets follow its one-row layout and Escape restores the draft', () => {
   withBar(40, LONG_URL, ({ bar, draw }) => {
@@ -46,6 +64,22 @@ test('address menu hit targets follow its one-row layout and Escape restores the
     assert.equal(bar.menuKey('\r'), 'home');
     assert.match(draw(() => bar.menuKey('\x1b')).text, /draft/);
     assert.equal(bar.editing, true);
+  });
+});
+
+test('graphic menu keyboard selection reaches bookmarks and settings', () => {
+  withBar(40,LONG_URL,({bar})=>{
+    bar.graphicRenderer=()=>{};
+    bar.setMenu(0);
+    assert.equal(bar.menuKey('\r'),'bookmarks');
+    bar.menuKey('\x1b[B');
+    assert.equal(bar.menuKey('\r'),'bookmark_add');
+    bar.menuKey('\x1b[B');
+    assert.equal(bar.menuKey('\r'),'settings');
+    bar.menuKey('\x1b[A');
+    assert.equal(bar.menuKey('\r'),'bookmark_add');
+    bar.menuKey('\x1b');
+    assert.equal(bar.menuIndex,-1);
   });
 });
 
@@ -330,7 +364,7 @@ test('status expiry and the loading spinner repaint a static page', async () => 
   const bar = new UrlBar();
   const lines = [];
   process.stdout.write = function (line, ...args) {
-    if (typeof line === 'string' && line.startsWith('\x1b[1;1H')) { lines.push(line); return true; }
+    if (typeof line === 'string' && (line.startsWith('\x1b[1;1H') || line.startsWith('\x1b7\x1b[1;2H'))) { lines.push(line); return true; }
     return write.call(this, line, ...args);
   };
   try {
@@ -343,6 +377,8 @@ test('status expiry and the loading spinner repaint a static page', async () => 
     const spinner = lines.at(-1);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.notEqual(lines.at(-1), spinner);
+    assert.match(lines.at(-1), /^\x1b7\x1b\[1;2H/);
+    assert.doesNotMatch(lines.at(-1), /about:blank/);
     bar.loading = false;
     assert.equal(bar._spinTimer, null);
   } finally { bar.setHidden(true); process.stdout.write = write; }
@@ -355,31 +391,127 @@ test('handleInput strips C1 and bidi control characters', () => {
   });
 });
 
-test('the fork toolbar keeps navigation, the bookmark star and the menu on row three', () => {
-  withBar(80, LONG_URL, ({ bar, draw }) => {
+test('toURL does not treat javascript:// as a navigable URL', () => {
+  assert.ok(!toURL('javascript://%0aalert(1)').startsWith('javascript:'));
+  assert.equal(toURL('https://example.com'), 'https://example.com');
+});
+
+test('slash commands filter and wrap, with explicit selection before Enter', async () => {
+  let result;
+  withBar(80, LONG_URL, ({ bar, draw, done }) => {
+    const list = draw(() => bar.handleInput('/'));
+    assert.match(list.text, /\/b .*\/zoom .*\/reload .*\/stop .*\/touch .*\/drop .*\/pdf .*\/shot .*\/mhtml/);
+    assert.equal(list.col, 5);
+    assert.match(list.text, /Up\/Down Tab/);
+    assert.match(draw(() => bar.handleInput('\x1b[B')).text, /Open or search bookmarks/);
+    assert.equal(list.text.length, 80);
+    const matches = draw(() => bar.handleInput('s'));
+    assert.match(matches.text, /\/stop  \/shot/);
+    assert.doesNotMatch(matches.text, /\/touch/);
+    assert.match(draw(() => bar.handleInput('\x1bOA')).text, /Save PNG/);
+    assert.match(draw(() => bar.handleInput('\x1b[B')).text, /Stop loading/);
+    assert.equal(bar.text, '/s');
+    bar.handleInput('\r');
+    result = done;
+  });
+  assert.deepEqual(await result, { command: 'stop' });
+  withBar(80, '', ({ bar, done }) => {
+    bar.insertText('/s');
+    bar.handleInput('\r');
+    result = done;
+  });
+  assert.equal(await result, toURL('/s'));
+});
+
+test('click and Tab fill without navigating, zoom levels follow the keyboard steps', async () => {
+  let result;
+  withBar(90, '', ({ bar, draw, done }) => {
+    const row = draw(() => bar.handleInput('/'));
+    const levels = draw(() => bar.handleClick(row.text.indexOf('/zoom') + 1));
+    assert.equal(bar.text, '/zoom ');
+    assert.match(levels.text, /reset  50  67  75  80  90  100  110  125/);
+    bar.handleInput('1');
+    bar.handleInput('2');
+    bar.handleInput('\t');
+    assert.equal(bar.text, '/zoom 125');
+    assert.ok(bar.editing);
+    bar.handleInput('\r');
+    result = done;
+  });
+  assert.deepEqual(await result, { command: 'zoom', value: '125' });
+});
+
+test('narrow command lists stay in one row, follow selection and cancel without execution', async () => {
+  let result;
+  withBar(15, '', ({ bar, draw, done }) => {
+    bar.handleInput('/');
+    const last = draw(() => bar.handleInput('\x1b[A'));
+    assert.match(last.text, /\/mhtml/);
+    assert.equal(last.text.length, 15);
+    bar.handleInput('\t');
+    assert.equal(bar.text, '/mhtml');
+    bar.handleInput('\x1b');
+    result = done;
+  });
+  assert.equal(await result, null);
+});
+
+test('address history is recent, bounded and excludes private URL components', () => {
+  const history = new AddressHistory();
+  for (const address of ['file:///tmp/test', 'casty://settings', 'data:text/plain,hi',
+    'https://user:pass@private.test/', 'https://[']) history.visit(address);
+  assert.equal(history.suggest('pr'), undefined);
+  history.visit('https://ex.test/Docs?key=secret#fragment');
+  history.visit('http://example.test:1234/Path');
+  assert.equal(history.suggest('EX').address, 'http://example.test:1234/');
+  assert.equal(history.suggest('https://ex').address, 'https://ex.test/');
+  assert.equal(history.suggest('ex.test/'), undefined);
+  assert.equal(history.suggest('ex.test/d'), undefined);
+  assert.deepEqual(history.suggest('ex.test/D'), { address: 'https://ex.test/Docs', suffix: 'ocs' });
+  history.visit('https://ex.test/Docs');
+  assert.equal(history.suggest('ex').address, 'https://ex.test/');
+  for (let i = 0; i < 100; i++) history.visit('https://site' + i + '.test/');
+  assert.equal(history.suggest('ex'), undefined);
+  assert.equal(new AddressHistory().suggest('site'), undefined);
+});
+
+test('history is a preview until accepted at the end of the input', async () => {
+  const history = new AddressHistory();
+  history.visit('http://example.test/Docs');
+  for (const key of ['\x1b[C', '\t', '\r']) {
+    let result;
+    withBar(40, '', ({ bar, draw, done }) => {
+      bar.history = history;
+      const row = draw(() => bar.insertText('exa'));
+      assert.match(row.text, /example\.test\//);
+      assert.doesNotMatch(row.text, /Docs/);
+      assert.equal(row.col, 7);
+      assert.equal(bar.text, 'exa');
+      bar.handleInput(key);
+      if (key !== '\r') {
+        assert.equal(bar.text, 'http://example.test/');
+        bar.handleInput('\r');
+      }
+      result = done;
+    });
+    assert.equal(await result, key === '\r' ? toURL('exa') : 'http://example.test/');
+  }
+  withBar(40, '', ({ bar, draw }) => {
+    bar.history = history;
+    bar.insertText('exa');
+    assert.doesNotMatch(draw(() => bar.handleInput('\x1b[D')).text, /example/);
+    bar.handleInput('\x1b[C');
+    assert.equal(bar.text, 'exa');
     bar.cancelEditing();
-    bar.row = 3;
-    bar.bookmarked = true;
-    const toolbar = draw(() => bar.render()).text;
-    assert.ok(toolbar.startsWith('[←] [→] [↻] [⌂] '));
-    assert.ok(toolbar.endsWith('[★] [⋮]'));
-    assert.equal(bar.navigationAt(10), 'reload');
-    assert.equal(bar.toolbarActionAt(75), 'bookmark_page');
-    assert.equal(bar.toolbarActionAt(79), 'menu');
-    const loading = draw(() => { bar.loading = true; }).text;
-    assert.ok(loading.startsWith('[←] [→] [×] [⌂] '));
-    assert.equal(bar.navigationAt(10), 'stop');
-    bar.loading = false;
+    bar.setDialog('prompt', 'Path', '');
+    assert.doesNotMatch(draw(() => bar.insertText('exa')).text, /example/);
+    assert.doesNotMatch(draw(() => bar.handleInput('/')).text, /\/zoom/);
+    bar.setDialog(null);
   });
 });
 
-test('the find editor returns the entered text without resolving it as an address', async () => {
-  let result;
-  withBar(80, LONG_URL, ({ bar }) => {
-    bar.cancelEditing();
-    result = bar.startEditing('Find');
-    bar.insertText('search words');
-    bar.handleInput('\r');
-  });
-  assert.equal(await result, 'search words');
+test('combining and formatting marks do not move the address caret', () => {
+  for (const ch of ['\u3099', '\u309a', '\u0651', '\u2060', '\ufeff', '\x7f', '\x90']) {
+    assert.equal(charWidth(ch.codePointAt(0)), 0);
+  }
 });

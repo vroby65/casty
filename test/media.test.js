@@ -15,8 +15,8 @@ import { launchChrome } from '../lib/chrome.js';
 import { setupPage } from '../lib/browser.js';
 import { loadConfig } from '../lib/config.js';
 
-async function until(check) {
-  for (let i = 0; i < 100; i++) {
+async function until(check, timeout = 2000) {
+  for (let i = 0; i < Math.ceil(timeout / 20); i++) {
     if (await check()) return;
     await delay(20);
   }
@@ -188,7 +188,7 @@ test('media relay authenticates before starting capture and rotates session toke
   const ws = f.connect(first, `/${first.token}/audio`);
   const [data] = await once(ws, 'message');
   assert.equal(data[0], 2);
-  assert.equal(data.length, 9601);
+  assert.equal(data.length, 3841);
   const other = f.connect(first, `/${first.token}/audio`);
   await once(other, 'message');
   ws.close();
@@ -283,7 +283,21 @@ test('page media lifecycle releases capture and supports restarting', { skip: !h
   browser = await launchChrome({ userDataDir: profile, headlessShellPath });
   const approvals = [];
   const tab = media.createTab((_origin, kinds) => { approvals.push(kinds); return true; });
-  ({ client } = await setupPage(browser, { width: 800, height: 600, mediaPort: media.port, mediaTab: tab }));
+  ({ client } = await setupPage(browser, { width: 800, height: 600, mediaPort: media.port, mediaTab: tab,
+    // Observe the relay before the document captures its WebSocket constructor.
+    onConnect: page => page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      window.sockets = [];
+      window.packetCount = 0;
+      const NativeWebSocket = window.WebSocket;
+      window.WebSocket = class extends NativeWebSocket {
+        constructor(url) {
+          super(url);
+          sockets.push(this);
+          this.addEventListener('message', () => packetCount++);
+        }
+      };
+    ` }),
+  }));
   const evaluate = async expression => {
     const { result, exceptionDetails } = await client.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
     assert.equal(exceptionDetails, undefined);
@@ -294,17 +308,8 @@ test('page media lifecycle releases capture and supports restarting', { skip: !h
     await client.send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
     await loaded;
     await evaluate(`
-      window.sockets = [];
+      window.WebSocket = class { constructor() { throw new Error('Page socket wrapper'); } };
       window.contexts = [];
-      window.packetCount = 0;
-      const NativeWebSocket = window.WebSocket;
-      window.WebSocket = class extends NativeWebSocket {
-        constructor(url) {
-          super(url);
-          sockets.push(this);
-          this.addEventListener('message', () => packetCount++);
-        }
-      };
       const NativeAudioContext = window.AudioContext;
       window.AudioContext = class extends NativeAudioContext {
         constructor(options) { super(options); contexts.push(this); }
@@ -316,7 +321,7 @@ test('page media lifecycle releases capture and supports restarting', { skip: !h
     await until(async () => await evaluate('packetCount > 0'));
   }
   async function stopped() {
-    await until(async () => await evaluate('sockets.every(s => s.readyState === WebSocket.CLOSED)'));
+    await until(async () => await evaluate('sockets.every(s => s.readyState === NativeWebSocket.CLOSED)'));
     assert.equal(await evaluate('contexts.every(c => c.state === "closed")'), true);
     await until(async () => {
       const counts = await f.counts();
@@ -391,7 +396,7 @@ test('page media lifecycle releases capture and supports restarting', { skip: !h
   await t.test('cloning tracks from two relays preserves each independent lifetime', async () => {
     await start('{ audio: true }');
     await evaluate('(async () => { window.other = await navigator.mediaDevices.getUserMedia({ audio: true }); })()');
-    await until(async () => await evaluate('sockets.at(-1).readyState === WebSocket.OPEN'));
+    await until(async () => await evaluate('sockets.at(-1).readyState === NativeWebSocket.OPEN'));
     await evaluate(`
       window.mixed = new MediaStream([...stream.getTracks(), ...other.getTracks()]).clone();
       stream.getTracks().forEach(t => t.stop());
@@ -399,8 +404,8 @@ test('page media lifecycle releases capture and supports restarting', { skip: !h
     `);
     assert.deepEqual(await evaluate('sockets.slice(-2).map(s => s.readyState)'), [1, 1]);
     await evaluate('mixed.getTracks()[0].stop()');
-    await until(async () => await evaluate('sockets.slice(-2).some(s => s.readyState === WebSocket.CLOSED)'));
-    assert.equal(await evaluate('sockets.slice(-2).filter(s => s.readyState === WebSocket.OPEN).length'), 1);
+    await until(async () => await evaluate('sockets.slice(-2).some(s => s.readyState === NativeWebSocket.CLOSED)'));
+    assert.equal(await evaluate('sockets.slice(-2).filter(s => s.readyState === NativeWebSocket.OPEN).length'), 1);
     await evaluate('mixed.getTracks()[1].stop()');
     await stopped();
   });
@@ -475,7 +480,7 @@ test('casty authorizes each requested device from its address bar', { skip: !hea
     media: true, videoDevice: 'test-video', audioDevice: 'test-input', homeUrl: origin,
   }));
   const launchWindow = () => spawn(process.execPath, ['--input-type=module', '-e',
-    "process.stdin.setRawMode = () => {}; process.argv.splice(1, 0, 'bin/casty.js'); await import('./bin/casty.js')",
+    "const {observeHtmlChrome}=await import('./test/html-ui-observer.mjs'); observeHtmlChrome(); process.stdin.setRawMode = () => {}; process.argv.splice(1, 0, 'bin/casty.js'); await import('./bin/casty.js')",
     '--', '--headless-shell', headlessShellPath, origin], {
     env: { ...process.env, HOME: home, TMUX: '', TERM_PROGRAM: 'bcon', CASTY_TRANSPORT: 'inline' },
   });
@@ -486,7 +491,7 @@ test('casty authorizes each requested device from its address bar', { skip: !hea
   cli.stderr.resume();
   const press = key => cli.stdin.write(key);
   try {
-    await until(() => events.includes('ready'));
+    await until(() => events.includes('ready'), 6000);
     press('a');
     await until(() => output.includes(origin + ' requests microphone'));
     assert.deepEqual(await f.counts(), { starts: 0, stops: 0 });
@@ -495,7 +500,7 @@ test('casty authorizes each requested device from its address bar', { skip: !hea
     assert.deepEqual(await f.counts(), { starts: 0, stops: 0 });
     output = '';
     press('a');
-    await until(() => output.includes('[F2] Allow'));
+    await until(() => output.includes('Allow · F2'));
     press('\x1bOQ');
     await until(() => events.includes('audio') && output.includes('[Mic]'));
     await until(async () => (await f.counts()).starts === 1);
@@ -505,7 +510,7 @@ test('casty authorizes each requested device from its address bar', { skip: !hea
     press('v');
     await until(() => output.includes(origin + ' requests camera'));
     assert.equal((await f.counts()).starts, 1);
-    press('\x1b[<0;3;3M\x1b[<0;3;3m');
+    press('\x1b[<0;60;19M\x1b[<0;60;19m'); // graphical Allow button
     await until(() => events.includes('video') && output.includes('[Mic+Cam]'));
     await until(async () => (await f.counts()).starts === 2);
     press('s');
@@ -519,7 +524,7 @@ test('casty authorizes each requested device from its address bar', { skip: !hea
     let otherOutput = '';
     other.stdout.on('data', data => { otherOutput += data.toString(); });
     other.stderr.resume();
-    await until(() => events.filter(x => x === 'ready').length === 3 && otherOutput.includes('[Mic]'));
+    await until(() => events.filter(x => x === 'ready').length === 3 && otherOutput.includes('[Mic]'), 6000);
     other.stdin.write('a');
     await until(() => events.filter(x => x === 'audio').length === 2);
     assert.equal((await f.counts()).starts, 2); // Both windows use the same microphone process.

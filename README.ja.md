@@ -1,49 +1,86 @@
 # casty
 
-ターミナルで本物の Chrome ブラウザを動かす。[Hironobu Sano による Casty](https://github.com/sanohiro/casty) のフォークです。
+> **Casty HTML 2.0.1-html.2:** [Sanohiro の Casty 2.0.1](https://github.com/sanohiro/casty) をベースとするフォークのメインバージョンです。[HTML レンダリングのブラウザー UI](docs/html-chrome.md) に上部タブ、ツールバー、右側メニュー、ブックマーク、ダイアログを備えています。
 
-**[English](README.md)**
+ターミナルで本物の Chrome ブラウザを動かす。
 
-casty は w3m や lynx のようなテキストブラウザではありません。ヘッドレス Chrome を起動し、CDP でレンダリング結果を取得して、Kitty graphics protocol でターミナルに描画します。Chrome のリモートデスクトップがターミナルに収まった感じです。
+**[English](README.md)** · [インストール](#インストール) · [使い方](#使い方) · [キーバインド](#キーバインド) · [設定](#設定) · [端末別の設定](#環境別の設定) · [トラブルシューティング](#トラブルシューティング)
 
-![Kitilix 上の Casty とブックマークメニュー](docs/screenshot-kitilix.png)
+Kitty graphics protocol 対応の[端末](#環境別の設定)で、JavaScript や WebGL を使うページも操作できます。SSH 先の Web アプリにも X11 転送や VNC は不要です。
 
-<video src="https://github.com/user-attachments/assets/552f1972-bb53-481e-9516-c36b7e5085d8" autoplay loop muted playsinline></video>
+🚀 **casty 2.0** なら、ターミナルで DOOM が遊べます！ [見どころを見る →](#casty-20-の見どころ)
+
+![Kitilix 上で動作する Casty HTML](docs/html-chrome-tabs.png)
+
+[▶ ブラウザ操作 · 41秒](https://github.com/user-attachments/assets/552f1972-bb53-481e-9516-c36b7e5085d8) &nbsp; [▶ DOOM · 13秒](https://github.com/user-attachments/assets/73ffc41d-2dc1-4708-b22d-79d70341eeaf)
+
+## casty 2.0 の見どころ
+
+<img align="right" width="38%" src="docs/casty-doom.gif" alt="kitty 上の casty で旋回しながら射撃する DOOM">
+
+kitty で[ブラウザ版 DOOM](https://js-dos.com/games/doom.exe.html)を遊ぶときも、旋回しながら連射できます。
+
+- **[キーボード](#キーバインド)** — 対応端末では、長押し・同時押し・キーを離した瞬間もページに伝わります。
+- **[アドレスバー](#アドレスバー)** — 最近の URL を補完し、`/` でコマンドを検索。`/zoom` でタブごとに拡大・縮小できます。
+- **部分転送** — 文字入力など、画面の一部だけが変わるときの転送量を抑えます。
+- **動的解像度** — 転送が追いつかないときに一時的に解像度を下げ、動きを滑らかにします（既定でオン）。
+
+本文中の ![NEW][new] は 2.0 の新機能を示します。
+
+<br clear="right">
 
 ## 仕組み
 
 ```
-ターミナル（あなた）     casty               Chrome（ヘッドレス）
+ターミナル（あなた）  casty                 Chrome（ヘッドレス）
 ┌──────────────┐      ┌──────────────┐      ┌──────────────┐
-│  Kitty       │ ←──  │  Screencast  │ ←──  │  完全な Web   │
-│  graphics    │      │  + 高解像度   │      │  レンダリング  │
-│  画面表示     │      │  キャプチャ   │      │  JS, CSS,    │
+│  Kitty       │ ←──  │  Screencast  │ ←──  │  完全な Web  │
+│  graphics    │      │  + 高解像度  │      │  レンダリング│
+│  画面表示    │      │  キャプチャ  │      │  JS, CSS,    │
 │              │ ──→  │  入力        │ ──→  │  Canvas,     │
-│  マウス/KB    │      │  ブリッジ     │      │  WebGL       │
+│  マウス/KB   │      │  ブリッジ    │      │  WebGL       │
 └──────────────┘      └──────────────┘      └──────────────┘
 ```
 
-レンダリングはすべて Chrome がやります。casty はフレームをターミナルに流して入力を返すだけのブリッジ（約2300行）。Playwright も puppeteer も使わず、WebSocket で生 CDP を叩いています。
+ページの描画は Chrome が行います。casty は画面をターミナルに表示し、キーとマウスの入力を CDP で Chrome に送ります。
 
-本物の Chrome なので JavaScript, CSS, Canvas, WebGL 全部動きます。ステルスパッチで Google ログインも通ります。マウスのクリック、スクロール、ドラッグ、キーボード入力 — 普通のブラウザと同じ操作ができます。
+JavaScript、CSS、Canvas、WebGL を使うページを、マウスやキーボードで操作できます。ログインの可否はサイトや実行環境によって異なります。
 
-## どういうときに使う？
+<br>
 
-SSH でヘッドレスサーバーに入っていて Web ページを確認したいとき、普通は `curl` か `lynx` か X11 転送しかない。casty ならターミナルを離れずに本物のブラウザが使えます。X11 も VNC も Wayland もいらない。Kitty 対応ターミナルさえあれば OK。
+## ほかのターミナルブラウザとの比較
 
-### Google Meet でカメラ＆マイク（実験的）
+casty とほかの TUI ブラウザを、ページの表示方法と JavaScript 対応の 2 点で比較します。
 
-![casty で Google Meet](docs/screenshot-meet.png)
+| ブラウザ | ターミナルでの表示 | JavaScript |
+|---|---|---|
+| casty | Chrome の画面（Kitty graphics） | ○ |
+| Browsh | Firefox の画面を文字で再現 | ○ |
+| w3m / Lynx | テキスト | × |
 
-ffmpeg 経由でカメラとマイクをキャプチャし、Google Meet や Zoom 等の WebRTC サイトで使えます。`ffmpeg` のインストールが必要です。映像はデバイスから直接取得するため、背景エフェクトは使えません。有効にするには[設定](#設定)を参照。
-
-## Upstream 1.7.0
-
-ターミナルごとのウィンドウが同じ Chrome プロファイルを共有し、別々のタブを持ちます。Cookie とサイトデータは再起動後も保持されます。未保存の変更を確認するダイアログはアドレスバーに表示されます。ダウンロード先は `~/Downloads` です。同名ファイルがある場合は番号が付きます。
-
-画像転送の `auto` は共有メモリ、ファイル、インラインの順に試します。Linux ではファイル転送時に利用できるメモリ上のストレージを優先します。新しい映像取り込み方式でスクロールと動画再生が滑らかになります。SSH 経由では Zellij と Herdr を除いてインライン転送を使用します。[リリースノート](docs/release-notes/v1.7.0.md)
+<br>
 
 ## インストール
+
+```bash
+npm install -g git+https://github.com/vroby65/casty.git
+```
+
+<br>
+
+### 必要環境
+
+- macOS、Linux、または Windows 上の [WSL 2](#windows-で-wsl-2-を使う場合)（Windows ネイティブは非対応）
+- [Kitty graphics protocol 対応端末](#環境別の設定)（[tmux の設定](#tmux)）
+- Node.js 22 以上（推奨は 24 または 26 LTS）と Bash
+- ブラウザの自動インストール用に、macOS と x64 Linux では `curl` と `unzip`、ARM64 Linux では `npx`
+
+<details>
+<summary>アップデート・ソースからの起動</summary>
+
+`npm install -g git+https://github.com/vroby65/casty.git` で更新後、すべての casty ウィンドウを閉じて起動し直します。
+
+**ソースから起動**
 
 ```bash
 git clone https://github.com/vroby65/casty.git
@@ -51,209 +88,521 @@ cd casty && npm install
 ./bin/casty
 ```
 
-初回起動時に Chrome Headless Shell が `~/.casty/browsers/` に自動インストールされます。
+</details>
 
-既存の standalone headless shell を使う場合は、実行ファイルを明示的に指定できます。
+<details>
+<summary>既存の Chrome Headless Shell を使う</summary>
+
+すべての casty ウィンドウを閉じてから `casty --headless-shell PATH` で起動します。常に使う場合は[設定](#設定)の **Advanced settings → Chrome Headless Shell path** にパスを保存します。
+
+指定できるのは単体の Headless Shell です。デスクトップ版 Chrome は使えません。指定中は casty によるブラウザのインストールと更新をスキップします。
+
+Debian の例
 
 ```bash
-casty --headless-shell /usr/bin/chromium-headless-shell https://example.com
+sudo apt install chromium-headless-shell fonts-noto-cjk fonts-noto-color-emoji
+casty --headless-shell /usr/bin/chromium-headless-shell
 ```
 
-`~/.casty/config.json` に `"headlessShellPath": "/usr/bin/chromium-headless-shell"`
-を保存することもできます。起動引数が設定ファイルより優先されます。明示指定した場合は
-自動ダウンロード・更新確認を行わず、無効なパスはエラーになります。指定がなければ
-casty 管理の headless shell を使い、システムの Chrome/Chromium は自動選択しません。
-外部の実行ファイルも、デスクトップ版ではなく standalone headless shell が対象です。
+</details>
 
-最小構成の Debian で外部の headless shell を選ぶ場合は、
-`apt install chromium-headless-shell ca-certificates fonts-noto-cjk fonts-noto-color-emoji`
-でブラウザとフォントを導入し、上の例のように実行ファイルを指定できます。
-
-更新後は Casty の全ウィンドウを閉じ、再度起動してください。
-
-### 必要環境
-
-- **Kitty graphics protocol** 対応ターミナル（動作確認済み: Ghostty, kitty, bcon）
-- Node.js 22 以降
-- Bash。Chrome の自動インストールには macOS と x64 Linux で `curl` と `unzip`、ARM64 Linux で `npx` が必要です。
-
-### tmux
-
-tmux 内で casty を使う場合は、Kitty graphics のエスケープシーケンスを
-ターミナルまで通すために passthrough を有効にしてください:
-
-```tmux
-set -g allow-passthrough on
-```
+<br>
 
 ## 使い方
 
 ```bash
 casty https://google.com
-casty https://youtube.com
-casty   # ホームページを開く
 ```
+
+`casty` だけで起動するとホームページが開きます。初回起動時に Chrome Headless Shell を自動でインストールします。
+
+**Alt+L** で URL や検索語を入力し、**Enter** で開きます。終了は **Ctrl+Q** です。
+
+<br>
 
 ### キーバインド
 
 | キー | アクション |
 |------|-----------|
-| Alt+L | アドレスバー |
-| Alt+F | ヒントモード（Vimium 風） |
-| Alt+Left / Right | 戻る / 進む |
-| Alt+Home | ホームページ |
-| F5 / Ctrl+R | ページを再読み込み |
-| Shift+F5 | キャッシュを使わずに再読み込み |
-| Esc | 読み込みを停止、またはメニューを閉じる |
-| Alt+E | ブラウザメニュー |
-| Ctrl+D | ページをブックマークに追加 |
-| Ctrl+F | ページ内を検索 |
-| Ctrl+T / Ctrl+W | タブを開く / 閉じる |
-| Alt+Up / Down | 前 / 次のタブ |
-| Alt+C | 選択テキストをコピー |
-| Ctrl+V | ペースト |
-| Ctrl+Q | 終了 |
+| Alt+L | [アドレスバー](#アドレスバー) |
+| Alt+F | [ヒントモード](#ヒントモード)（Vimium 風） |
+| Alt+S | [ページ内検索](#ページ内検索) |
+| Alt+← / Alt+→ | 戻る / 進む |
+| Ctrl+T / Ctrl+W | [タブ](#タブ)を開く / 閉じる |
+| Alt+↑ / Alt+↓ | 前のタブ / 次のタブ（Ctrl+PageUp / Ctrl+PageDown も可） |
+| Alt+C / Ctrl+V | 選択範囲をコピー / [貼り付け](#ctrlv-で貼り付けられない) |
+| Ctrl+Q | ウィンドウを閉じる |
+| Ctrl+C | アドレスバー・検索・ヒント・メニュー・ダイアログではキャンセル。それ以外は終了 |
 
-`~/.casty/keys.json` でカスタマイズ可能。
+Mac の **Alt** は **Option** です。[Option の設定と SSH](#mac-の-option-キー)
 
-### ヒントモード
+![NEW][new] 長押し・同時押しを使うには、[対応端末](test/README.md#held-keys)で tmux を通さずに casty を起動してください。
 
-**Alt+F** でクリック可能な要素にラベルを表示。ラベルを入力してクリック。ホームロウキー (`a s d f j k l`) を使用。
+<details>
+<summary>キーバインドを変更する（<code>~/.casty/keys.json</code>）</summary>
+
+例として、Ctrl+C をページに渡し、F5 で再読み込みする設定です。
+
+```json
+{
+  "ctrl+c": "none",
+  "f5": "reload"
+}
+```
+
+検索には `search`、ズームには `zoom_in`・`zoom_out`・`zoom_reset` を指定できます。変更後は新しいウィンドウで試してください。
+
+</details>
+
+<br>
 
 ### アドレスバー
 
-**Alt+L** で開く。URL または検索クエリを入力。`/b クエリ` でブックマーク検索。
+**Alt+L** で開きます。薄く表示された URL は **→** または **Tab** で補完し、**Enter** だけなら入力した文字列を使います。
 
-長い通知や確認メッセージは **← / →** でページを切り替え、**Home / End** で先頭・末尾へ移動できます。確認は **Enter** で承認、**Esc** でキャンセルでき、通知はどちらのキーでも閉じられます。
+候補はこのウィンドウで開いた URL から選びます。認証情報付きの URL は除外し、クエリとフラグメントは取り除きます。
 
-1 行目にはページのタイトルがあり、右端の [x] で終了します。
-2 行目のタブをクリックして切り替えます。**+** で開き、**×** で閉じます。**‹ / ›** で隠れたタブを表示します。**!** はダイアログへの応答待ちを示します。3 行目には戻る・進む・再読み込み・ホームとアドレスがあります。読み込み中は再読み込みボタンが停止ボタンに変わります。右端の `[⋮]` でメニューを開きます。
-リンクで新しいタブを開くと、そのタブが選択されます。
+ツールバーで戻る・進む・再読み込み・ホームを選べます。**☆** でブックマーク、右側の **☰** でメニューを開きます。アドレスバーの右クリックでもメニューを開けます。
+
+<p><img src="docs/html-chrome-menu.png" alt="右側の HTML メニュー" width="780"></p>
+
+<br>
+
+#### コマンド
+
+![NEW][new] **Alt+L** → `/` で一覧を開き、続けて入力すると絞り込めます。**↑/↓** で選択、**Tab** またはクリックで補完、**Enter** で実行、**Esc** でキャンセルします。
+
+| コマンド | 操作 |
+|---|---|
+| `/b` | [ブックマーク](#ブックマーク)を開く |
+| `/b 検索語` | 名前か URL に検索語を含む最初のブックマークを開く |
+| `/stop` | 読み込みを中止 |
+| `/reload` | 再読み込み。タブがクラッシュしたときにも使えます |
+| `/touch` | 左クリックとドラッグでタップ・スワイプを行うモードをタブごとに切り替え |
+| `/zoom`、`/zoom 125` | タブの倍率を確認、または指定（50〜200%） |
+| `/zoom +`、`/zoom -`、`/zoom reset` | 拡大、縮小、100% に戻す |
+| `/pdf`、`/shot`、`/mhtml` | [ページを保存](#ダウンロードとページの保存) |
+| `/drop` | [ファイルをドロップ](#アップロード) |
+
+<br>
+
+### ヒントモード
+
+**Alt+F** で画面内のリンクや入力欄などに最大 300 個のラベルを表示します。`a s d f j k l` の組み合わせを入力して選択し、**Esc** でキャンセルします。
+
+![NEW][new] 同一オリジンのフレーム内も選択できます。別オリジンでは枠にフォーカスします。
+
+<br>
+
+### ページ内検索
+
+**Alt+S** でページ内を検索します。大文字を含めると大文字・小文字を区別します。フレーム内は対象外です。
+
+| 操作 | キー |
+|---|---|
+| 次へ / 前へ | Ctrl+S / Ctrl+R |
+| 前回の検索を繰り返す | 検索欄が空のときに Ctrl+S |
+| 一致箇所に留まる | Enter |
+| 元の位置に戻る | Esc または Ctrl+G |
+
+<br>
+
+### マウスとトラックパッド
+
+マウスのサイドボタンで戻る・進むができます。アドレスバー上、またはページの端を越えての横スワイプ・横ホイールでも移動します。
+
+<br>
+
+### タブ
+
+<p><img src="docs/html-chrome-tabs.png" alt="上部のグラフィカルなタブ" width="720"></p>
+
+- タブが1つでも画面上部にタブバーが表示されます。**＋** で新規、**×** か中クリックで閉じます。**‹ / ›** でスクロール。**!** はダイアログの応答待ちです。
+- リンクを**中クリック**または **Ctrl+クリック**で背景タブに開きます。**Shift** を押しながら開くと、そのタブに移動します。
+- 端末ごとにタブは独立し、Chrome とサイトデータは共有します。
+
+<br>
+
+### ダイアログとプルダウン
+
+中央の HTML ダイアログのボタンまたは下のキーで操作します。長いメッセージは **← / →** でスクロールします。
+
+| ダイアログ | Enter | Esc |
+|------------|-------|-----|
+| 通知 | 閉じる | 閉じる |
+| 確認 | OK | キャンセル |
+| テキスト入力 | 編集した文字列を送信 | キャンセル |
+| 未保存の変更 | ページを離れる | ページに残る |
+
+![NEW][new] 対応する Chrome では、単一選択のプルダウンをページ内で操作できます。
+
+<br>
+
+### ダウンロードとページの保存
+
+保存先は casty を実行するマシンの `~/Downloads` です。同名ファイルには連番が付きます。
+
+ページを保存するには **Alt+L** → コマンド → **Enter** の順に入力します。
+
+- `/pdf` — 印刷用レイアウトの PDF
+- `/shot` — ページ全体の PNG
+- ![NEW][new] `/mhtml` — ページと読み込み済みの画像などを1ファイルに保存。ログイン後の非公開情報も含まれる場合があります。
+
+スクロールして初めて読み込まれる部分は、先に表示してから保存してください。
+
+<br>
+
+### アップロード
+
+ファイル選択時はアドレスバーにパスを入力します。貼り付けや端末へのドロップも使えます。**SSH では接続先のパスを指定します。**
+
+- **Tab** で補完・候補の切り替え、**Enter** で確定、**Esc** でキャンセル。
+- 複数選択できる場合は `~/Pictures/*.png` のように指定できます（最大200件）。複数件に一致したら件数を確認して再度 **Enter**。
+- ![NEW][new] ドロップ欄に渡すには、`/drop` を実行 → ドロップ先をクリック → ファイル1件のパスを入力 → **Enter**。すぐにアップロードされる場合があります。
+
+<br>
 
 ### ブックマーク
 
-`[☆]` をクリックすると現在のページを保存します。保存済みのページは `[★]` で表示されます。メニューの **Bookmarks** で名前をクリックしてページを開きます。右端の `[D]` または選択中のブックマークで Delete を押すと削除できます。
+`/b` または `casty://bookmarks` で一覧を開き、**Add bookmark** で登録します。保存先は `~/.casty/bookmarks.json` です。
 
-`~/.casty/bookmarks.json` を作成:
+<p><img src="docs/screenshot-bookmarks.png" alt="検索欄、保存したリンク、編集・削除ボタンが並ぶブックマーク画面" width="620"></p>
 
-```json
-{
-  "GitHub": "https://github.com",
-  "YouTube": "https://youtube.com"
-}
-```
+<br>
 
-### 設定
+### Google Meet でカメラ＆マイク（実験的）
 
-右端の `[⋮]` メニューの **Preferences** または `casty://settings` で設定を変更し、HTTP キャッシュを消去できます。ホームページと検索 URL はウィンドウを開いたまま反映されます。言語、画像の転送方式と形式、マウス追跡、スクロール幅は新しいウィンドウに反映されます。カメラ、マイク、ブラウザーの実行ファイルを変更した場合は全ウィンドウを閉じてください。サイトがカメラやマイクを要求した場合は **F2** で許可、**Esc** で拒否します。
+<p><img src="docs/screenshot-meet.png" alt="Ghostty 上の casty で Google Meet のビデオ通話" width="720"></p>
 
-`~/.casty/config.json`:
+1. casty を動かすマシンに `ffmpeg` をインストールします。SSH では接続先のカメラとマイクを使います。
+2. `casty://settings` で **Enable camera and microphone for WebRTC** をオンにして **Save changes** を押します。
+3. すべての casty ウィンドウを閉じてから起動し直します。
+4. サイトからの要求を **F2** で許可、**Esc** で拒否します。
 
-```json
-{
-  "homeUrl": "https://github.com/vroby65/casty",
-  "searchUrl": "https://www.google.com/search?q=",
-  "transport": "auto",
-  "format": "auto"
-}
-```
+<p><img src="docs/screenshot-media-permission.png" alt="サイトがマイクを要求したときの許可表示" width="780"></p>
 
-| キー | 説明 | デフォルト |
-|------|------|-----------|
-| `homeUrl` | スタートページ | `https://github.com/vroby65/casty` |
-| `headlessShellPath` | 外部の standalone headless shell の実行ファイル | 空（自動取得版） |
-| `searchUrl` | 検索エンジン URL | `https://www.google.com/search?q=` |
-| `transport` | 画像転送方式: `auto`, `file`, `inline` | `auto` (bcon/kitty→file、他→inline) |
-| `format` | キャプチャ形式: `auto`, `png`, `jpeg`（JPEG は bcon の file 転送のみ。他は PNG） | `auto` (bcon の file→jpeg adaptive、他→png) |
-| `mouseMode` | `1002` (ボタンイベント) or `1003` (全イベント) | `1003` (ホバー有効) |
-| `media` | WebRTC 用カメラ/マイク有効化（実験的、`ffmpeg` 必要） | `false` |
+カメラとマイクを両方使っている間は、URL の前に `[Mic+Cam]` が表示されます。
 
-Ghostty ではピクセル単位のマウス座標を使い、拡大時のホバーとクリックを正確にします。tmux 内ではセル座標を使います。
+<p><img src="docs/screenshot-camera-and-microphone-active.png" alt="カメラとマイクの使用中の表示" width="780"></p>
 
-## 比較
+HTTPS または localhost などのループバックアドレスが対象です。許可はサイト・機器ごとに全ウィンドウで共有され、最後のウィンドウを閉じると失効します。背景エフェクトは非対応です。
 
-| | casty | Browsh | w3m/lynx |
-|---|---|---|---|
-| エンジン | Chrome | Firefox | 独自パーサー |
-| 描画 | ピクセルそのまま | テキスト近似 | テキストのみ |
-| JavaScript | 動く | 動く | 動かない |
-| 表示方式 | Kitty graphics | 文字セル | 文字セル |
-| 依存 | Node.js + Chrome | Go + Firefox | 単体 |
+<br>
+
+## 設定
+
+アドレスバーで `casty://settings` を開き、変更後に **Save changes** を押します。
+
+<p><img src="docs/screenshot-settings.png" alt="ホームページ、配色、PDF 用紙サイズ、言語、カメラとマイクを選べる設定画面" width="620"></p>
+
+| 変更した項目 | 反映されるタイミング |
+|---|---|
+| ホームページ、検索 URL、PDF 用紙サイズ | 次に使うとき |
+| カメラ・マイク、Chrome Headless Shell のパス | 全ウィンドウを閉じて再起動したとき |
+| その他の設定 | 新しいウィンドウを開いたとき（新規タブには反映されません） |
+
+**Clear cache…** はキャッシュだけを削除します。ログイン情報やブックマークは残ります。
 
 <details>
-<summary>技術詳細</summary>
+<summary>設定ファイルの項目と既定値（<code>~/.casty/config.json</code>）</summary>
 
-全体で約2300行の JavaScript です。中でやっていること:
+| キー | 設定内容 | 既定値 |
+|---|---|---|
+| `homeUrl` | 起動時と新規タブのページ | `https://github.com/sanohiro/casty` |
+| `searchUrl` | 検索語の前に付ける URL | `https://www.google.com/search?q=` |
+| `appearance` ![NEW][new] | ページとタブの配色。端末に合わせる `auto`、`light`、`dark` | `auto` |
+| `pdfPaper` | `/pdf` の用紙サイズ。`a4` または `letter` | `a4` |
+| `language` | サイトに要求する言語（例 `ja-JP`） | システムの言語 |
+| `media` | カメラとマイクの使用を許可できるようにする（実験的） | `false` |
+| `headlessShellPath` | 単体の Headless Shell のパス | 空（自動取得） |
+| `transport` | [画像転送方式](#画像転送方式の選択) | `auto` |
+| `format` | `auto`、`png`、`jpeg`。JPEG は bcon の `file`・`shm` で画面が動いている間のみ | `auto` |
+| `adaptiveResolution` ![NEW][new] | 表示倍率1.5倍以上で、転送が遅れると一時的に解像度を下げる | `true` |
+| `minimizeBackgroundTabs` ![NEW][new] | 非表示タブの描画を抑える（実験的）。動画・通話・ゲームが止まる場合あり | `false` |
+| `mouseMode` | ホバーとドラッグは `1003`、ドラッグのみは `1002` | `1003` |
+| `scrollStep` | `line` は端末1行、`notch` は100 px。`auto` は Option 変換時に `line`、それ以外は `notch` | `auto` |
 
-- chrome-headless-shell を起動して生 CDP WebSocket で通信
-- `Runtime.enable` は絶対に送らない（Google ログインが壊れる。これは苦労して発見した）
-- ステルスパッチは `Page.addScriptToEvaluateOnNewDocument` でページロード前に注入
-- フレーム取得はハイブリッド方式: 低解像度 Screencast で変更を検知して、`Page.captureScreenshot` で DPR 対応の高解像度フレームを取得
-- bcon のファイル転送では JPEG→PNG のアダプティブ切替: スクロール中や動画再生中は高速な JPEG、止まったら鮮明な PNG
-- CSI 14t でターミナルのピクセルサイズを取得して自動ズーム
+</details>
 
+<br>
+
+### 画像転送方式の選択
+
+casty が Chrome の画面を画像として端末に送る方法を選びます。**通常は Automatic（自動）のままで使えます。**
+
+| 方式 | 使い分け |
+|---|---|
+| Automatic（`auto`） | 起動時に端末が対応する方式を自動で選びます。 |
+| Shared memory（`shm`） | casty と端末が同じ共有メモリを使える場合に選べます。 |
+| File（`file`） | 端末が casty の一時ファイルを読める場合に使えます。 |
+| Inline（`inline`） | 画像を端末に直接送ります。ローカルでアドレスバーしか表示されないときに試してください。 |
+
+今回だけ試すには `CASTY_TRANSPORT=inline casty` のように指定します。次回以降も使うには、`casty://settings` の **Advanced settings → Image transfer** で方式を選び、**Save changes** を押します。
+
+**SSH で使う場合**
+
+- **直接接続・tmux** — 手元の端末から SSH 先の一時ファイルや共有メモリを読み取れないため、**Inline** 固定です。
+- **SSH 先の Zellij・Herdr** — casty と同じマシンで Zellij や Herdr が画像を受け取り、手元の端末に送ります。casty 側は **Automatic** のままで使えます。
+
+<br>
+
+## 環境別の設定
+
+お使いの端末で追加設定が必要な場合は、「設定・注意点」欄のリンクから手順を確認できます。
+
+| 端末名 | ページ表示を確認した環境 | 設定・注意点 |
+|---|---|---|
+| Ghostty | macOS、Linux | [Ctrl+Enter で全画面になる場合](#shiftenterctrlenter-が効かない) |
+| kitty | macOS、Linux | [tmux でのキー設定](#tmux) |
+| Rio 0.5 | macOS、Linux、WSL 2 | Windows 版はそのまま使えます |
+| WezTerm 20240203 | macOS、Linux、WSL 2 | Windows 版は [ConPTY の更新](#windows-版-wezterm-でページが表示されない)が必要です。[Shift+Enter・Ctrl+Enter の設定](#shiftenterctrlenter-が効かない) |
+| iTerm2 3.7 | macOS | — |
+| bcon | Linux | 背景タブで開くには中クリック。Ctrl+クリックは URL コピー |
+
+<br>
+
+### Mac の Option キー
+
+- **Mac で特殊文字を入力する** — `casty --no-mac-option`
+- **SSH 先で Option を Alt として使う** — 接続先で `casty --mac-option`。端末が Alt を送る場合は不要です。
+
+<br>
+
+### Windows で WSL 2 を使う場合
+
+Node.js と casty は **WSL 2 内**にインストールします。Windows 版の端末では `inline` で画像を転送します。
+
+`shm` や `file` を使うには、同じ WSL ディストリビューションに Linux 版の端末をインストールし、[WSLg](https://learn.microsoft.com/ja-jp/windows/wsl/tutorials/gui-apps) で起動します。
+
+<br>
+
+### ターミナルマルチプレクサ
+
+| マルチプレクサ | 表示 | 設定・注意点（kitty で検証） |
+|---|:---:|---|
+| tmux 3.5a、3.7c | ○ | [パススルーの設定](#tmux)が必要。tmux 内から SSH する場合、起動時とリサイズ時はそのペインを選択 |
+| Zellij 0.46.1 | ○ | 追加設定なし。macOS では SSD への書き込みが増える場合あり |
+| Herdr 0.9.5 | ○ | 追加設定なし |
+| zmx 1.0.2 | ○ | 追加設定なし |
+| GNU Screen 4.9.1 | × | 画像のパススルーに非対応 |
+
+<br>
+
+#### tmux
+
+tmux 3.3 以降では `~/.tmux.conf` に次の設定を追加します。
+
+```tmux
+set -g allow-passthrough on # Images
+
+# casty 2.0
+# Distinguish Shift/Ctrl+Enter
+set -s extended-keys on
+# End drags when switching panes
+set -s focus-events on
 ```
-bin/casty          シェルラッパー（Chrome インストール/更新）
-bin/casty.js       エントリポイント（ターミナル、ズーム、リサイズ）
-lib/browser.js     CDP ブラウザ制御、フレームキャプチャ
-lib/cdp.js         軽量 CDP WebSocket クライアント
-lib/chrome.js      Chrome 検出、起動、プロファイルクリーンアップ
-lib/kitty.js       Kitty graphics protocol（file/inline）
-lib/input.js       マウス/キーボード処理
-lib/hints.js       Vimium 風ヒントモード
-lib/urlbar.js      アドレス/検索バー
-lib/config.js      ユーザー設定
-lib/keys.js        キーバインド設定
-lib/bookmarks.js   ブックマーク検索
+
+> ![NEW][new] **casty 2.0 に更新する方へ** — `extended-keys` と `focus-events` の2行を追加してください。
+
+<br>
+
+**クリップボード（任意）**
+
+**Alt+C** には端末の OSC 52 書き込み対応が必要です。**Ctrl+V** には `tmux -V` の結果に合う設定を追加します。
+
+**3.7 以降** — システムのクリップボードから貼り付けます。端末で OSC 52 の読み取りを許可してください。
+
+```tmux
+set -s set-clipboard on
+set -s get-clipboard request
+```
+
+**3.3〜3.6** — tmux の最新バッファから貼り付けます。システムのクリップボードには端末の貼り付け操作を使ってください。
+
+```tmux
+set -s set-clipboard on
+```
+
+<br>
+
+**端末別の tmux の起動方法（Shift+Enter・Ctrl+Enter 対応）**
+
+既存のセッションでは `tmux source-file ~/.tmux.conf` を実行後、デタッチして再接続します。
+
+| 端末と事前設定 | 新規 | 再接続 |
+|---|---|---|
+| bcon・WezTerm | `tmux -T extkeys` | `tmux -T extkeys attach` |
+| Ghostty（Ctrl+Enter の割り当てを解除） | `tmux -T extkeys` | `tmux -T extkeys attach` |
+| kitty・Rio（下のキー設定を追加） | `tmux` | `tmux attach` |
+
+> [!TIP]
+> 毎回 `-T extkeys` を使う場合は `~/.zshrc` や `~/.bashrc` に追加できます。
+>
+> ```sh
+> alias tmux='tmux -T extkeys'
+> ```
+
+<details>
+<summary>Ghostty — <code>config.ghostty</code></summary>
+
+Ctrl+Enter で全画面表示に切り替わる場合は、[Ghostty の設定ファイル](https://ghostty.org/docs/config)に次の行を追加します。他のアプリでもこのショートカットは無効になります。
+
+```conf
+keybind = ctrl+enter=unbind
 ```
 
 </details>
 
+<details>
+<summary>kitty — <code>~/.config/kitty/kitty.conf</code></summary>
+
+次の2行を追加します。他のアプリにも影響するため、casty 専用の設定ファイルを推奨します。
+
+```conf
+map shift+enter send_text all \x1b[13;2u
+map ctrl+enter send_text all \x1b[13;5u
+```
+
+</details>
+
+<details>
+<summary>Rio — <code>~/.config/rio/config.toml</code></summary>
+
+既存の `[bindings]` がある場合は、`keys` 配列に2件だけ追加します。Rio 0.5.32 では `ctrl` の代わりに `control` を使ってください。
+
+```toml
+[bindings]
+keys = [
+    { key = "Enter", with = "shift", esc = "\u001b[13;2u" },
+    { key = "Enter", with = "control", esc = "\u001b[13;5u" },
+]
+```
+
+</details>
+
+<br>
+
 ## トラブルシューティング
+
+![NEW][new] まず、問題が起きた端末・ペインで `casty doctor` を実行してください。端末や設定に加え、casty が自動取得した Chrome のバージョンも確認できます。起動中のセッションでは古い版が動いている場合があります。`unconfirmed` は端末から確認応答がなかったことを示します。
+
+<br>
+
+### casty が起動しない、または Chrome がクラッシュする
+
+- **画像転送方式を変更した後** — `CASTY_TRANSPORT=auto casty casty://settings` で開き、**Advanced settings → Image transfer** を **Automatic** に戻します。
+- **外部の Headless Shell を指定した場合** — `--headless-shell` または `headlessShellPath` のパスと実行権限を確認します。ブラウザの切り替え前に全ウィンドウを閉じてください。
+
+<details>
+<summary>ブラウザを再インストールする・新しいプロファイルで試す</summary>
+
+自動取得したブラウザが壊れた場合は、全ウィンドウを閉じてから次を実行します。ブラウザだけを退避して再取得するため、設定やログイン情報は残ります。
+
+```bash
+mv ~/.casty/browsers ~/.casty/browsers.backup-$(date +%s) && casty
+```
+
+初期設定で試す場合は、全ウィンドウを閉じて `~/.casty` を別名で退避します。ブックマークやログイン情報は退避先に残ります。
+
+</details>
+
+<br>
+
+### アドレスバーしか表示されない
+
+- **tmux** — まず tmux の外で試します。表示できたら[パススルーの設定](#tmux)を確認します。[SSH で再接続した場合](#tmux-と-ssh)
+- **Windows 版 WezTerm** — [ConPTY の更新手順](#windows-版-wezterm-でページが表示されない)を確認します。
+- **ローカル端末** — `CASTY_TRANSPORT=inline casty` を試します。表示できたら[画像転送方式](#画像転送方式の選択)に **Inline** を保存し、新しいウィンドウを開きます。
+
+<br>
+
+### 残像・文字のぼやけ
+
+| 症状 | 試すこと |
+|---|---|
+| 古い画像が残る | `CASTY_PARTIAL=0 casty` で部分転送を無効にする |
+| スクロール中に文字がぼやける | `CASTY_ADAPTIVE_RESOLUTION=0 casty` で動的解像度を無効にする |
+
+<br>
+
+### bcon で共有メモリが使えない
+
+信頼できるセッションでのみ、bcon の設定ファイルの `[security]` に `allow_kitty_remote = true` を追加します。端末出力からローカルファイルの読み取りや共有メモリの削除を要求できるようになります。
+
+<br>
+
+### tmux と SSH
+
+- **SSH で再接続すると画像が出ない** — そのペインで casty を再起動します。画像転送方式は起動時に決まります。
+- **tmux 内から SSH すると画像がずれる** — casty のペインを選択してリサイズします。
+- **SSH 先に Ghostty の端末情報がない** — ローカルの Ghostty で `SERVER` を接続先に置き換えて実行します。
+
+  ```sh
+  infocmp -x xterm-ghostty |
+    ssh SERVER tic -x -
+  ```
+
+<br>
+
+### Shift+Enter・Ctrl+Enter が効かない
+
+| 症状 | 対処 |
+|---|---|
+| tmux で通常の Enter になる | [端末別の起動方法](#tmux)に従って再接続 |
+| WezTerm で通常の Enter になる（tmux 外） | `~/.wezterm.lua` の設定テーブルに `enable_kitty_keyboard = true` を追加し、casty を再起動 |
+| Ghostty で Ctrl+Enter が全画面になる | [Ghostty の設定](https://ghostty.org/docs/config)に `keybind = ctrl+enter=unbind` を追加。他のアプリでもこのショートカットは無効になります |
+
+<br>
+
+### ページのコピーボタンが効かない
+
+テキストのコピーボタンと **Alt+C** には端末の OSC 52 書き込み許可が必要です。埋め込みフレーム内のボタンでは、テキストを選択して **Alt+C** を試してください。
+
+<br>
+
+### Ctrl+V で貼り付けられない
+
+端末側の貼り付け操作（macOS では通常 **Cmd+V**）を使えます。**Ctrl+V** には端末の OSC 52 読み取り対応が必要です。[tmux の設定](#tmux)も確認してください。
+
+<br>
+
+### 音が出ない
+
+音声は casty を実行しているマシンで再生されます。SSH では手元に転送されません。実行先の出力デバイスと音量を確認してください。
+
+<br>
 
 ### ARM64 Linux で動画を読み込めない
 
-対応する動画・音声形式は headless-shell のビルドによって異なります。一部の ARM64 Linux 版は、AV1／VP9 動画や Opus 音声には対応していても、H.264 動画や AAC 音声には対応していません。動画が読み込めない、長さが 0 秒と表示される場合は、この制限が関係している可能性があります。端末への画像転送形式を変更してもコーデックは追加されません。
+動画の長さが 0 秒になる場合は、Headless Shell が H.264 や AAC に対応していない可能性があります。[再生環境の診断手順](test/README.md#video-playback-diagnostics)
 
-ソースコードを取得している場合は、問題のページを casty で開いたまま、同じユーザーの別端末から診断できます。
+<br>
 
-```bash
-node scripts/diagnose-playback.mjs
-```
+### Windows 版 WezTerm でページが表示されない
 
-ブラウザのバージョン、対応形式、再生エラー、再生状態、Linux の音声出力情報が `.local-logs/playback-*.json` に保存されます。既存のセッションを調べるだけで、ページの移動は行いません。
+WezTerm 20240203（Windows x64）で確認した手順です。
 
-### YouTube で音が出ない（Ubuntu Server）
+1. WezTerm を別フォルダにコピーします。
+2. コピー先の `wezterm-gui.exe` と同じ場所にある `conpty.dll` と `OpenConsole.exe` を [Microsoft.Windows.Console.ConPTY 1.25.261109001](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.25.261109001) の x64 版に置き換えます。
+3. コピー先から WezTerm を起動し、WSL 2 で casty を試します。
 
-Chrome はシステムのオーディオサーバーを通じて直接音声を再生します。音が出ない場合：
-
-```bash
-sudo apt install pulseaudio
-sudo usermod -aG audio $USER
-# ログアウトして再ログイン後：
-pulseaudio --start
-```
-
-### Chrome がクラッシュする
-
-casty が起動しない、または Chrome がクラッシュする場合、ブラウザキャッシュを削除してください：
-
-```bash
-rm -rf ~/.casty/browsers
-casty  # Chrome が自動で再ダウンロードされます
-```
-
-すべての設定とプロファイルをリセットするには：
-
-```bash
-rm -rf ~/.casty
-```
+<br>
 
 ## 謝辞
+
+**@vroby65** さんが実装したアドレスバーの確認ダイアログを取り込みました。また、Chrome が開いたタブを追跡する仕組みとキーボード操作は、同氏の実装をもとに下部タブに取り入れました。[確認ダイアログの元 PR](https://github.com/sanohiro/casty/pull/13)・[タブの元 PR](https://github.com/sanohiro/casty/pull/14)
 
 入力とページ遷移の修正は、[Issue #5](https://github.com/sanohiro/casty/issues/5) で共有された
 [jjtseng93 さんの fork](https://github.com/jjtseng93/casty) をもとに取り込みました。
 
+<br>
+
 ## ライセンス
 
 MIT
+
+---
+
+[ソース構成と実装メモ](CLAUDE.md) · [テストの実行方法](test/README.md)
+
+[new]: docs/new.svg
